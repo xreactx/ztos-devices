@@ -1,0 +1,10 @@
+[Unit]
+Description=Mark this boot slot successful (A/B retry counter)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/qbootctl -m
+
+[Install]
+WantedBy=multi-user.target
