@@ -37,10 +37,14 @@ rootfs_target = "userdata"
 defaulted = ["bootimg_header_version"]
 
 [userspace]
-daemons = ["rmtfs", "pd-mapper", "tqftpserv"]
+# rmtfs (modem storage), pd-mapper (protection domains: the ADSP and modem
+# services), tqftpserv (the modem reads its config over QRTR TFTP): built from
+# linux-msm sources by build-helpers.sh into overlay/usr/local
+daemons = ["rmtfs", "pd-mapper", "tqftpserv", "bluetooth"]
 
 [ztmetro]
-scale = 2.5
+# the S9 (570 ppi) is 2.5; the 6T is 402 ppi
+scale = 1.75
 vibrator = "auto"
 rotation = 0
 
