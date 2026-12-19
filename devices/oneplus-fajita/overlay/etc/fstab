@@ -1,0 +1,7 @@
+# Static information about the filesystems.
+# See fstab(5) for details.
+
+# <file system> <dir> <type> <options> <dump> <pass>
+# The pmOS initramfs waits for a pmOS_boot partition when this file has no
+# entries; fajita has none (the kernel lives in boot_a/boot_b), so list root.
+LABEL=pmOS_root	/	ext4	rw,relatime	0 1
