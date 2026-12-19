@@ -1,0 +1,50 @@
+[device]
+codename = "oneplus-fajita"
+name = "OnePlus 6T"
+arch = "aarch64"
+status = "untested"
+origin = "pmos"
+
+[source.pmos]
+pmaports_commit = "a34ca2eeb66d7874d4f6193bc832e058457b3f00"
+device_pkg = "device-oneplus-fajita"
+kernel_pkg = "linux-postmarketos-qcom-sdm845"
+firmware_pkgs = ["firmware-oneplus-sdm845"]
+category = "community"
+
+[kernel]
+mainline = true
+version = "7.1_rc1"
+artifacts_sha256 = ""
+soc = "sdm845"
+gpu_driver = "freedreno"
+
+[boot]
+flash_method = "fastboot"
+bootimg_header_version = 0
+kernel_offset = "0x00008000"
+ramdisk_offset = "0x01000000"
+tags_offset = "0x00000100"
+base = "0x00000000"
+second_offset = "0x00f00000"
+pagesize = 4096
+dtb = "qcom/sdm845-oneplus-fajita"
+cmdline = "console=ttyMSM0,115200"
+append_dtb = true
+qcdt = false
+sparse = true
+rootfs_target = "userdata"
+defaulted = ["bootimg_header_version"]
+
+[userspace]
+daemons = ["rmtfs", "pd-mapper", "tqftpserv"]
+
+[ztmetro]
+scale = 2.5
+vibrator = "auto"
+rotation = 0
+
+[verified]
+date = ""
+by = ""
+checklist = {}
