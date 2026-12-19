@@ -1,0 +1,22 @@
+From: ztOS OnePlus 6T port
+Subject: [PATCH] ASoC: codecs: wcd934x: enable MCLK for capture
+
+MCLK is only a supply of RX_BIAS, so the codec's bias and system clock
+run only while something plays. A capture-only stream then gets nothing
+but zeros. Make MCLK a supply of the capture AIFs too.
+
+Tested on a OnePlus 6T: capture alone read all zeros before, and both
+built-in mics record with nothing playing after.
+---
+--- a/sound/soc/codecs/wcd934x.c
++++ b/sound/soc/codecs/wcd934x.c
+@@ -5709,6 +5709,9 @@
+ 	{"AIF1 CAP", NULL, "AIF1_CAP Mixer"},
+ 	{"AIF2 CAP", NULL, "AIF2_CAP Mixer"},
+ 	{"AIF3 CAP", NULL, "AIF3_CAP Mixer"},
++	{"AIF1 CAP", NULL, "MCLK"},
++	{"AIF2 CAP", NULL, "MCLK"},
++	{"AIF3 CAP", NULL, "MCLK"},
+ 
+ 	WCD934X_SLIM_TX_AIF_PATH(0),
+ 	WCD934X_SLIM_TX_AIF_PATH(1),
