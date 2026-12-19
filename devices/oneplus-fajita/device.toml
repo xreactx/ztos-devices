@@ -40,8 +40,9 @@ defaulted = ["bootimg_header_version"]
 # rmtfs (modem storage), pd-mapper (protection domains: the ADSP and modem
 # services), tqftpserv (the modem reads its config over QRTR TFTP), qbootctl
 # (marks the A/B slot booted, or the bootloader drops it after 7 tries): built
-# from linux-msm sources by build-helpers.sh into overlay/usr/local
-daemons = ["rmtfs", "pd-mapper", "tqftpserv", "bluetooth", "qbootctl-mark-successful"]
+# from linux-msm sources by build-helpers.sh into overlay/usr/local;
+# uim-select (activates the SIM) comes before ModemManager
+daemons = ["rmtfs", "pd-mapper", "tqftpserv", "bluetooth", "qbootctl-mark-successful", "uim-select", "ModemManager"]
 
 [ztmetro]
 # the S9 (570 ppi) is 2.5; the 6T is 402 ppi

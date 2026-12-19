@@ -1,0 +1,13 @@
+[Unit]
+Description=Activate the SIM card for ModemManager
+After=rmtfs.service tqftpserv.service pd-mapper.service
+Before=ModemManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/uim-select
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

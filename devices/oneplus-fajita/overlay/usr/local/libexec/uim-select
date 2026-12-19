@@ -1,0 +1,23 @@
+#!/bin/sh
+# Activate the SIM's USIM application as the modem's primary GW session. The
+# 6T's modem firmware leaves that to the host (Android's RIL does it); without
+# it ModemManager reports "sim-missing". The first slot with a card wins.
+DEV=qrtr://0
+n=0
+while [ $n -lt 30 ]; do
+	n=$((n + 1))
+	status=$(timeout 10 qmicli -d $DEV --uim-get-card-status 2> /dev/null) || { sleep 2; continue; }
+	case $status in *"Primary GW:   slot"*) echo "already active"; exit 0 ;; esac
+	# "SLOT AID" of the first USIM application
+	set -- $(printf '%s\n' "$status" | awk '
+		/^Slot \[/ { gsub(/[^0-9]/, "", $2); slot = $2 }
+		/Application type:/ { usim = /usim/ }
+		want { gsub(/[ \t]/, ""); print slot, $0; exit }
+		/Application ID:/ && usim { want = 1 }')
+	if [ $# -eq 2 ]; then
+		timeout 10 qmicli -d $DEV --uim-change-provisioning-session="session-type=primary-gw-provisioning,activate=yes,slot=$1,aid=$2" > /dev/null &&
+			{ echo "SIM in slot $1 activated"; exit 0; }
+	fi
+	sleep 2
+done
+echo "no usable SIM found"	# not an error: the phone works without one
