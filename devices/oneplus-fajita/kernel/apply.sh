@@ -15,3 +15,9 @@ for p in "$here"/*.patch; do
 	rel=$(sed -n 's/^pkgrel=//p' APKBUILD)
 	sed -i "s/^pkgrel=.*/pkgrel=$((rel + 1))/" APKBUILD
 done
+# the Bluetooth call audio driver is new: switch it on
+c=config-postmarketos-qcom-sdm845.aarch64
+if ! grep -q WCN3990_BT $c; then
+	sed -i 's/^CONFIG_SND_SOC_WCD934X=m$/&\nCONFIG_SND_SOC_WCN3990_BT=m/' $c
+	sed -i "s|^[0-9a-f]*  $c\$|$(sha512sum $c)|" APKBUILD
+fi
