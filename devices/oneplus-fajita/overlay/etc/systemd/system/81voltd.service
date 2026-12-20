@@ -1,0 +1,12 @@
+[Unit]
+Description=IMS data service for VoLTE (QMI over QRTR)
+After=ModemManager.service uim-select.service
+Wants=ModemManager.service
+
+[Service]
+ExecStart=/usr/local/bin/81voltd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

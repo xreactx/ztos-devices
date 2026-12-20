@@ -9,7 +9,9 @@
 #   tqftpserv  the modem reads its configuration from us over QRTR TFTP
 #   qbootctl   A/B slot control: marks each boot successful, or the bootloader
 #              counts it as a failed try and gives up on the slot after 7
-# They are compiled from pinned linux-msm commits in a throwaway Arch Linux
+#   81voltd    the IMS data service: brings up the carrier's "ims" connection
+#              when the modem asks for it, which VoLTE needs (postmarketOS)
+# They are compiled from pinned commits in a throwaway Arch Linux
 # ARM root (under qemu, in a user namespace: no sudo), and installed into
 # this device's overlay under /usr/local, with their systemd units.
 #
@@ -26,6 +28,7 @@ RMTFS=b30a3eb38f9a
 PD_MAPPER=34ae9570a7ab
 TQFTPSERV=eb4b9a04ff92
 QBOOTCTL=39a6e6daaf02
+VOLTD=41925112e607
 
 mkdir -p "$WORK"
 cat > "$WORK/inner.sh" <<EOF
@@ -47,7 +50,7 @@ if [ ! -e \$R/.keyring ]; then
 	ch pacman-key --populate archlinuxarm >/dev/null
 	touch \$R/.keyring
 fi
-ch pacman --disable-sandbox --noconfirm --needed -Syu base-devel git meson ninja xz zstd zlib systemd-libs >/dev/null
+ch pacman --disable-sandbox --noconfirm --needed -Syu base-devel git meson ninja xz zstd zlib systemd-libs modemmanager libqmi >/dev/null
 cat > \$R/tmp/build.sh <<'IN'
 set -eu
 # in the environment, not on make's command line: the Makefiles add -lqrtr to them
@@ -61,6 +64,8 @@ cd /src/rmtfs && make -s prefix=/usr/local && make -s prefix=/usr/local DESTDIR=
 cd /src/pd-mapper && make -s prefix=/usr/local && make -s prefix=/usr/local DESTDIR=/out install
 cd /src/tqftpserv && meson setup b --prefix=/usr/local -Dsystemd-unit-prefix=/usr/local/lib/systemd/system >/dev/null && ninja -C b >/dev/null && DESTDIR=/out ninja -C b install >/dev/null
 cd /src/qbootctl && meson setup b --prefix=/usr/local >/dev/null && ninja -C b >/dev/null && install -Dm755 b/qbootctl /out/usr/local/bin/qbootctl
+git clone -q https://gitlab.postmarketos.org/modem/81voltd.git /src/81voltd && cd /src/81voltd && git checkout -q $VOLTD
+PKG_CONFIG_PATH=/usr/local/lib/pkgconfig meson setup b --prefix=/usr/local >/dev/null && ninja -C b >/dev/null && install -Dm755 b/81voltd /out/usr/local/bin/81voltd
 IN
 ch sh /tmp/build.sh
 EOF
@@ -68,7 +73,7 @@ unshare --map-auto --map-root-user --mount --fork --pid sh "$WORK/inner.sh"
 
 OUT=$WORK/root/out
 mkdir -p "$OVERLAY/usr/local/bin" "$OVERLAY/etc/systemd/system"
-for b in rmtfs pd-mapper tqftpserv qbootctl qrtr-lookup qrtr-cfg; do
+for b in rmtfs pd-mapper tqftpserv qbootctl 81voltd qrtr-lookup qrtr-cfg; do
 	f=$(find "$OUT" -type f -name "$b" | head -1)
 	[ -n "$f" ] || { echo "no $b built" >&2; exit 1; }
 	install -m755 "$f" "$OVERLAY/usr/local/bin/$b"
