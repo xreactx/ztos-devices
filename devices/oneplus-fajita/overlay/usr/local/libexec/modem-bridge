@@ -114,7 +114,10 @@ def phone_apps():
     return pids
 
 
-def run(*command):
+def run(*commands):
+    """Programs, each once the one before it is over."""
+    command, *rest = commands
+
     def done(process, result):
         try:
             _, _, err = process.communicate_utf8_finish(result)
@@ -123,6 +126,8 @@ def run(*command):
         if not process.get_if_exited() or process.get_exit_status():
             say(' '.join(command[:4]) + ':', (err or 'failed').strip())
         bridge.refresh_soon()
+        if rest:
+            run(*rest)
     process = Gio.Subprocess.new(command, Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE)
     process.communicate_utf8_async(None, None, done)
 
@@ -499,12 +504,15 @@ class Bridge:
             os.unlink(mark)
         uuid = self.connection()
         if uuid:
-            run('nmcli', 'connection', 'modify', uuid, 'connection.autoconnect', 'yes' if on else 'no')
-            run('nmcli', '--wait', '60', 'connection', 'up' if on else 'down', uuid)
+            # (connected first, then by itself from now on: the other way
+            # round it connects twice at once, which crashes ModemManager 1.24)
+            auto = ('nmcli', 'connection', 'modify', uuid, 'connection.autoconnect', 'yes' if on else 'no')
+            link = ('nmcli', '--wait', '60', 'connection', 'up' if on else 'down', uuid)
+            run(*((link, auto) if on else (auto, link)))
         elif on:
             # (no access point set: NetworkManager finds the carrier's own)
-            run('nmcli', 'connection', 'add', 'type', 'gsm', 'con-name', 'Mobile', 'ifname', '*',
-                'gsm.auto-config', 'yes')
+            run(('nmcli', 'connection', 'add', 'type', 'gsm', 'con-name', 'Mobile', 'ifname', '*',
+                 'gsm.auto-config', 'yes'))
         self.refresh()
 
     def apn(self):
@@ -520,8 +528,8 @@ class Bridge:
             return
         uuid = self.connection()
         if uuid and values.get('apn'):
-            run('nmcli', 'connection', 'modify', uuid, 'gsm.auto-config', 'no', 'gsm.apn', values['apn'],
-                'gsm.username', values.get('user', ''), 'gsm.password', values.get('password', ''))
+            run(('nmcli', 'connection', 'modify', uuid, 'gsm.auto-config', 'no', 'gsm.apn', values['apn'],
+                 'gsm.username', values.get('user', ''), 'gsm.password', values.get('password', '')))
             if os.path.exists(DATA + '/data_on'):
                 GLib.timeout_add_seconds(2, lambda: self.data(True))
 
