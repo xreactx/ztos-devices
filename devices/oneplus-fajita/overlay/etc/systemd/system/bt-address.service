@@ -1,0 +1,11 @@
+[Unit]
+Description=Give the Bluetooth controller its address
+After=bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/bt-address
+
+[Install]
+WantedBy=multi-user.target
