@@ -11,6 +11,7 @@ No numbers or texts go to the journal."""
 import glob
 import os
 import pwd
+import signal
 import stat
 import time
 
@@ -96,6 +97,21 @@ def name_of(number):
 
 def notify(app, title, text):
     tell_shell('notify ' + '|'.join(one_line(t).replace('|', '/')[:200] for t in (app, title, text)))
+
+
+def phone_apps():
+    """The Phone app's processes, but for a call screen of the shell's own."""
+    pids = []
+    for path in glob.glob('/proc/[0-9]*/cmdline'):
+        try:
+            with open(path, 'rb') as f:
+                argv = f.read().split(b'\0')
+            mine = os.stat(path).st_uid == USER
+        except OSError:
+            continue
+        if mine and os.path.basename(argv[0]) == b'ztphone' and not {b'--call-screen', b'--emergency'} & set(argv):
+            pids.append(int(path.split('/')[2]))
+    return pids
 
 
 def run(*command):
@@ -270,8 +286,27 @@ class Bridge:
         self.since, self.answered = int(time.time()), 0
         self.speaker = self.mute = False
         self.publish()
-        tell_shell('screen on')
-        tell_shell('call_screen')
+        if incoming:
+            # (a call made here has the Phone app in front already)
+            tell_shell('screen on')
+            self.call_screen(phone_apps())
+
+    def call_screen(self, apps, tries=20):
+        """The call over the lock screen. The shell lets the Phone app cover
+        the lock until its window goes, which an app opened by hand does not do
+        when the call ends: that one is closed first, and the shell starts the
+        call screen that closes by itself."""
+        if tries == 20:
+            for pid in apps:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        if tries and phone_apps():
+            GLib.timeout_add(50, self.call_screen, apps, tries - 1)
+        elif self.call:
+            tell_shell('call_screen')
+        return False
 
     def call_over(self, result):
         kind = 'out' if not self.incoming else 'in' if self.answered else 'missed'
