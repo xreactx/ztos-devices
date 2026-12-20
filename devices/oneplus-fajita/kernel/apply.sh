@@ -10,7 +10,8 @@ for p in "$here"/*.patch; do
 	grep -q "$n" APKBUILD && { echo "$n: already there"; continue; }
 	cp "$p" .
 	sed -i "s|^\tenable-dynamic-ftrace.patch\$|&\n\t$n|" APKBUILD
-	sed -i "\$ s|^\"\$|$(sha512sum "$n")\n\"|" APKBUILD
+	# (in the place of its name in the list above: abuild goes by the order)
+	sed -i "s|^[0-9a-f]*  enable-dynamic-ftrace.patch\$|&\n$(sha512sum "$n")|" APKBUILD
 	rel=$(sed -n 's/^pkgrel=//p' APKBUILD)
 	sed -i "s/^pkgrel=.*/pkgrel=$((rel + 1))/" APKBUILD
 done
