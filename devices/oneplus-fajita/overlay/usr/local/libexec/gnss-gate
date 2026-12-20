@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""GPS on demand for the OnePlus 6T: the modem's GNSS, by way of ModemManager,
+behind the sockets ztOS reads NMEA from (as ztos-gnss-gate has them on the S9):
+127.0.0.1:10110 and /run/ztos-gnss/nmea.sock.
+
+The first reader turns the GPS on; it goes off IDLE seconds after the last one
+left, and while the screen has been off for CAP seconds. A new reader is first
+sent the last fix, if there is one ($PZTLF,lat,lon,accuracy_m,unix_time), and
+every fix comes with its estimated accuracy ($PZTFX,accuracy_m,,). Positions
+are neither logged nor written to disk."""
+import glob
+import os
+import socket
+import subprocess
+import time
+
+from gi.repository import Gio, GLib, GLibUnix
+
+TCP = ('127.0.0.1', 10110)
+UNIX = '/run/ztos-gnss/nmea.sock'
+IDLE, CAP = 30, 600
+MM, MM_PATH = 'org.freedesktop.ModemManager1', '/org/freedesktop/ModemManager1'
+LOCATION = MM + '.Modem.Location'
+RAW, NMEA = 1 << 1, 1 << 2		# MMModemLocationSource
+TYPES = 'gga|rmc|gsv|gsa|vtg'		# the modem has none on by itself
+
+bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+listeners, readers = [], {}
+modem = None				# the modem whose GPS is on
+idle_since = off_since = None
+seen = {}				# the last sentences, by type: what is new is sent
+last = None				# (lat, lon, accuracy, time)
+next_try = 0
+
+
+def log(text):
+    print(text, flush=True)
+
+
+def call(path, interface, method, args=None):
+    return bus.call_sync(MM, path, interface, method, args, None, 0, 20000, None).unpack()
+
+
+def switch(path, on):
+    enabled = call(path, 'org.freedesktop.DBus.Properties', 'Get',
+                   GLib.Variant('(ss)', (LOCATION, 'Enabled')))[0]
+    wanted = enabled | RAW | NMEA if on else enabled & ~(RAW | NMEA)
+    call(path, LOCATION, 'Setup', GLib.Variant('(ub)', (wanted, False)))
+
+
+def start():
+    global modem, next_try
+    next_try = time.monotonic() + 10
+    try:
+        found = [p for p, i in call(MM_PATH, 'org.freedesktop.DBus.ObjectManager',
+                                    'GetManagedObjects')[0].items() if LOCATION in i]
+        if not found:
+            return log('no modem yet')
+        call(found[0], LOCATION, 'SetGpsRefreshRate', GLib.Variant('(u)', (1,)))
+        switch(found[0], True)
+        modem = found[0]
+        done = subprocess.run(['qmicli', '-d', 'qrtr://0', '--loc-set-nmea-types=' + TYPES],
+                              capture_output=True, text=True, timeout=15)
+        if done.returncode:
+            log('NMEA types: ' + done.stderr.strip())
+        seen.clear()
+        log('GPS on')
+    except (GLib.Error, subprocess.SubprocessError, OSError) as e:
+        log(f'GPS not started: {e}')
+
+
+def stop(why):
+    global modem
+    try:
+        switch(modem, False)
+        log('GPS off: ' + why)
+    except GLib.Error as e:
+        log(f'GPS not stopped: {e.message}')
+        # (a modem that is gone has no GPS on)
+        if not e.matches(Gio.dbus_error_quark(), Gio.DBusError.UNKNOWN_METHOD):
+            return
+    modem = None
+
+
+def sentence(body):
+    check = 0
+    for c in body:
+        check ^= ord(c)
+    return f'${body}*{check:02X}'
+
+
+def degrees(value, side):
+    raw = float(value)
+    whole = int(raw / 100)
+    return (whole + (raw - whole * 100) / 60) * (-1 if side in 'SW' else 1)
+
+
+def drop(fd):
+    reader = readers.pop(fd, None)
+    if reader:
+        GLib.source_remove(reader[1])
+        reader[0].close()
+
+
+def send(lines, to=None):
+    data = ''.join(line + '\r\n' for line in lines).encode()
+    for fd in [to] if to is not None else list(readers):
+        try:
+            if readers[fd][0].send(data) != len(data):
+                drop(fd)		# it does not keep up
+        except OSError:
+            drop(fd)
+
+
+def poll():
+    """The modem's sentences that are new since the last look."""
+    global last
+    text = call(modem, LOCATION, 'GetLocation')[0].get(NMEA, '')
+    groups = {}
+    for line in text.split():
+        if line.startswith('$G'):
+            groups.setdefault(line[3:6], []).append(line)
+    out = []
+    for kind in ('GGA', 'GSA', 'GSV', 'VTG', 'RMC'):	# a fix ends with its RMC
+        lines = groups.get(kind)
+        if not lines or (kind in seen and seen[kind] == lines and kind in ('GGA', 'RMC')):
+            continue
+        if seen.get(kind) != lines:
+            out += lines
+            seen[kind] = lines
+        if kind == 'GGA':
+            f = lines[-1].split('*')[0].split(',')
+            try:
+                if int(f[6]) > 0:
+                    accuracy = max(3.0, float(f[8]) * 4)
+                    last = (degrees(f[2], f[3]), degrees(f[4], f[5]), accuracy, int(time.time()))
+                    out.append(sentence(f'PZTFX,{accuracy:.1f},,'))
+            except (ValueError, IndexError):
+                pass
+    if out:
+        send(out)
+
+
+def screen_on():
+    states = []
+    for path in glob.glob('/sys/class/drm/card*-DSI-*/dpms'):
+        with open(path) as f:
+            states.append(f.read().strip())
+    return not states or 'On' in states
+
+
+def tick():
+    global idle_since, off_since, modem
+    now = time.monotonic()
+    idle_since = None if readers else idle_since or now
+    off_since = None if screen_on() else off_since or now
+    capped = off_since is not None and now - off_since > CAP
+    if modem:
+        if capped:
+            stop('the screen is off')
+        elif idle_since is not None and now - idle_since > IDLE:
+            stop('nobody reads it')
+        else:
+            try:
+                poll()
+            except GLib.Error as e:
+                log(f'modem: {e.message}')
+                modem = None
+    elif readers and not capped and now > next_try:
+        start()
+    return True
+
+
+def reader_said(fd, condition):
+    try:
+        if readers[fd][0].recv(4096):
+            return True
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    readers.pop(fd)[0].close()		# (returning False removes the watch)
+    return False
+
+
+def accept(fd, condition, listener):
+    conn, _ = listener.accept()
+    conn.setblocking(False)
+    n = conn.fileno()
+    readers[n] = (conn, GLib.io_add_watch(n, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, reader_said))
+    if last:
+        send([sentence('PZTLF,%.6f,%.6f,%.1f,%d' % last)], n)
+    return True
+
+
+tcp = socket.socket()
+tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+tcp.bind(TCP)
+if os.path.exists(UNIX):
+    os.unlink(UNIX)
+unix = socket.socket(socket.AF_UNIX)
+unix.bind(UNIX)
+os.chmod(UNIX, 0o666)
+for s in (tcp, unix):
+    s.listen(8)
+    listeners.append(s)
+    GLib.io_add_watch(s.fileno(), GLib.IO_IN, accept, s)
+GLib.timeout_add(1000, tick)
+loop = GLib.MainLoop()
+GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 15, loop.quit)
+loop.run()
+if modem:
+    stop('the gate stops')

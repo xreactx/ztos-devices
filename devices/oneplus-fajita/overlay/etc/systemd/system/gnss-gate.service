@@ -1,0 +1,12 @@
+[Unit]
+Description=GPS on demand: the modem's GNSS as NMEA, on while something reads it
+After=ModemManager.service
+
+[Service]
+ExecStart=/usr/local/libexec/gnss-gate
+RuntimeDirectory=ztos-gnss
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
