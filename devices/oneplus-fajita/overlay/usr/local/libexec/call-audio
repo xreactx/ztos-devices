@@ -2,7 +2,8 @@
 """Call audio for the OnePlus 6T: while ModemManager has a call under way, the
 sound card is on its "Voice Call" profile (earpiece and bottom microphone) and
 the DSP's voice stream is open. The sound itself goes between the modem and the
-codec; preparing the PCM is what starts it (as postmarketOS's q6voiced does).
+codec; the PCM has to be started as well as open, for that is when the codec
+enables its SLIMbus channels (postmarketOS's q6voiced only prepares it).
 Runs in the user's session, where PipeWire is."""
 import ctypes
 import subprocess
@@ -41,6 +42,19 @@ def card():
     return None, None
 
 
+def never_stop(pcm):
+    """No stop threshold: ALSA then starts playback with an empty buffer."""
+    params, boundary = ctypes.c_void_p(), ctypes.c_ulong()
+    alsa.snd_pcm_sw_params_malloc(ctypes.byref(params))
+    try:
+        alsa.snd_pcm_sw_params_current(pcm, params)
+        alsa.snd_pcm_sw_params_get_boundary(params, ctypes.byref(boundary))
+        alsa.snd_pcm_sw_params_set_stop_threshold(pcm, params, boundary)
+        return alsa.snd_pcm_sw_params(pcm, params)
+    finally:
+        alsa.snd_pcm_sw_params_free(params)
+
+
 def open_stream(direction):
     """Open and prepare the voice PCM. No data ever goes through it: the
     driver refuses reads and writes."""
@@ -49,6 +63,8 @@ def open_stream(direction):
     if err >= 0:
         # 1 channel, 8 kHz, no resampling, 40 ms; this prepares it too
         err = alsa.snd_pcm_set_params(pcm, S16_LE, RW_INTERLEAVED, 1, 8000, 0, 40000)
+        if err >= 0:
+            err = never_stop(pcm)
         if err < 0:
             alsa.snd_pcm_close(pcm)
     if err < 0:
@@ -68,7 +84,14 @@ def start():
     time.sleep(0.2)
     open_stream(CAPTURE)
     open_stream(PLAYBACK)
-    print('call audio on, %d streams' % len(streams), flush=True)
+    started = 0
+    for pcm in streams:
+        err = alsa.snd_pcm_start(pcm)
+        if err < 0:
+            print('voice stream start:', alsa.snd_strerror(err).decode(), flush=True)
+        else:
+            started += 1
+    print('call audio on, %d of 2 streams' % started, flush=True)
 
 
 def stop():
