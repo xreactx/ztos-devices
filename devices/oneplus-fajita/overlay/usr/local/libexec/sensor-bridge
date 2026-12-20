@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""The 6T's sensors for ztOS's shell, from iio-sensor-proxy.
+
+Stands in for ztoscsf-sensord, which speaks to the Galaxy S9's sensor hub, and
+keeps to its interface (upstream ztmetro/sensord/ztoscsf-sensord.c): commands
+on /run/ztoscsf-sensord.ctl, the state in /run/ztoscsf-sensors/status, and
+"orientation", "brightness-auto" and "proximity" lines to the shell. A sensor
+is only claimed while it is of use: the screen on, or a call up. No "opentone":
+it needs the light's colour, which iio-sensor-proxy does not give."""
+import glob
+import math
+import os
+import pwd
+import stat
+import time
+
+from gi.repository import Gio, GLib, GLibUnix
+
+PROXY, PATH = 'net.hadess.SensorProxy', '/net/hadess/SensorProxy'
+CTL, RUN = '/run/ztoscsf-sensord.ctl', '/run/ztoscsf-sensors'
+STATE = '/var/lib/ztoscsf-sensord/state'
+USER = 1000
+
+# the edge of the portrait screen that points up
+EDGE = {'normal': 0, 'right-up': 90, 'bottom-up': 180, 'left-up': 270}
+# the room's lux to the panel's nits, and its peak: the S9 daemon's table
+CURVE = ((1, 10), (7, 25), (55, 110), (700, 170), (1400, 250), (2500, 400))
+PEAK_NITS, FLOOR_L = 400.0, 18.03
+SMOOTH = 0.35               # share of each second's reading taken
+STEP = 40                   # permille: less than this is not worth a change
+BRIGHTER_S, DARKER_S = 2, 5
+
+
+def say(*words):
+    print(*words, flush=True)
+
+
+def tell_shell(line):
+    for path in glob.glob('/run/user/*/ztmetro.ctl'):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                os.write(fd, (line + '\n').encode())
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def permille(lux):
+    """The shell's brightness (L* of the panel's peak) for a room."""
+    nits = CURVE[0][1]
+    if lux >= CURVE[-1][0]:
+        nits = CURVE[-1][1]
+    else:
+        for (x0, y0), (x1, y1) in zip(CURVE, CURVE[1:]):
+            if x0 < lux <= x1:
+                nits = y0 + (y1 - y0) * math.log(lux / x0) / math.log(x1 / x0)
+    return round(10 * min(100.0, max(FLOOR_L, 116.0 * (nits / PEAK_NITS) ** (1 / 3) - 16.0)))
+
+
+class Sensors:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.want = {'auto': False, 'rotation': True}
+        self.screen, self.call = True, False
+        self.claimed = set()
+        self.lux = self.smooth = None
+        self.goal = self.away_since = None
+        self.load()
+        self.bus.signal_subscribe(PROXY, 'org.freedesktop.DBus.Properties', 'PropertiesChanged', PATH,
+                                  None, Gio.DBusSignalFlags.NONE,
+                                  lambda _b, _s, _p, _i, _n, args: self.readings(args.unpack()[1]))
+        Gio.bus_watch_name_on_connection(self.bus, PROXY, Gio.BusNameWatcherFlags.AUTO_START,
+                                         lambda *_: self.apply(), lambda *_: self.gone())
+        GLib.timeout_add_seconds(1, self.brightness)
+
+    def load(self):
+        try:
+            with open(STATE) as f:
+                for line in f:
+                    key, _, value = line.strip().partition(' ')
+                    if key in self.want:
+                        self.want[key] = value == 'on'
+        except OSError:
+            pass
+
+    def save(self):
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE + '.new', 'w') as f:
+            f.writelines('%s %s\n' % (k, 'on' if v else 'off') for k, v in self.want.items())
+        os.rename(STATE + '.new', STATE)
+
+    def status(self):
+        os.makedirs(RUN, exist_ok=True)
+        state = dict(auto=self.want['auto'], screen=self.screen, opentone=False,
+                     rotation=self.want['rotation'], call=self.call)
+        with open(RUN + '/status.new', 'w') as f:
+            f.writelines('%s=%s\n' % (k, 'on' if v else 'off') for k, v in state.items())
+        os.rename(RUN + '/status.new', RUN + '/status')
+
+    def apply(self):
+        """Claim what is of use now, and let go of the rest."""
+        useful = {'Accelerometer': self.screen and self.want['rotation'],
+                  'Light': self.screen and self.want['auto'], 'Proximity': self.call}
+        for sensor, use in useful.items():
+            if use == (sensor in self.claimed):
+                continue
+            try:
+                self.bus.call_sync(PROXY, PATH, PROXY, ('Claim' if use else 'Release') + sensor, None, None,
+                                   Gio.DBusCallFlags.NONE, 10000, None)
+            except GLib.Error as e:
+                say(sensor + ':', e.message)
+                continue
+            (self.claimed.add if use else self.claimed.discard)(sensor)
+            if use:                 # what it says already: only changes are signalled
+                try:
+                    self.readings(self.bus.call_sync(PROXY, PATH, 'org.freedesktop.DBus.Properties', 'GetAll',
+                                                     GLib.Variant('(s)', (PROXY,)), None,
+                                                     Gio.DBusCallFlags.NONE, 10000, None).unpack()[0])
+                except GLib.Error as e:
+                    say('reading:', e.message)
+        self.status()
+
+    def gone(self):
+        self.claimed.clear()
+        # (asked for again: the bus starts it)
+        GLib.timeout_add_seconds(5, lambda: self.apply())
+
+    def readings(self, values):
+        if 'Accelerometer' in self.claimed and values.get('AccelerometerOrientation') in EDGE:
+            tell_shell('orientation %d' % EDGE[values['AccelerometerOrientation']])
+        if 'Light' in self.claimed and 'LightLevel' in values:
+            self.lux = values['LightLevel']
+        if 'Proximity' in self.claimed and 'ProximityNear' in values:
+            tell_shell('proximity ' + ('near' if values['ProximityNear'] else 'far'))
+
+    def brightness(self):
+        """Once a second: a hand or a shadow passing over changes nothing."""
+        if 'Light' not in self.claimed or self.lux is None:
+            return True
+        level = math.log10(self.lux + 1)
+        self.smooth = level if self.smooth is None else self.smooth + (level - self.smooth) * SMOOTH
+        target = permille(10 ** self.smooth - 1)
+        if self.goal is None:
+            wait = 0
+        elif abs(target - self.goal) < STEP:
+            self.away_since = None
+            return True
+        else:
+            wait = BRIGHTER_S if target > self.goal else DARKER_S
+        now = time.monotonic()
+        self.away_since = self.away_since or now
+        if now - self.away_since >= wait:
+            self.goal, self.away_since = target, None
+            tell_shell('brightness-auto %d' % target)
+        return True
+
+    def command(self, line):
+        what, value = (line.split() + ['', ''])[:2]
+        if value not in ('on', 'off'):
+            return
+        on = value == 'on'
+        if what == 'screen':
+            self.screen = on
+        elif what == 'call':
+            if not on and self.call:
+                tell_shell('proximity far')
+            self.call = on
+        elif what in self.want:
+            self.want[what] = on
+            self.save()
+        else:
+            return
+        if what in ('screen', 'auto'):
+            self.lux = self.smooth = self.goal = self.away_since = None
+        self.apply()
+
+
+def control_pipe(sensors):
+    try:
+        os.unlink(CTL)
+    except FileNotFoundError:
+        pass
+    os.mkfifo(CTL, 0o600)
+    os.chown(CTL, 0, pwd.getpwuid(USER).pw_gid)
+    os.chmod(CTL, 0o620)
+    fd = os.open(CTL, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+    left = bytearray()
+
+    def readable(*_):
+        try:
+            left.extend(os.read(fd, 4096))
+        except BlockingIOError:
+            return True
+        while b'\n' in left:
+            end = left.index(b'\n')
+            line = left[:end].decode(errors='replace')
+            del left[:end + 1]
+            sensors.command(line)
+        if len(left) > 4096:
+            left.clear()
+        return True
+    GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, fd, GLib.IOCondition.IN, readable)
+
+
+if __name__ == '__main__':
+    os.umask(0o022)
+    sensors = Sensors()
+    control_pipe(sensors)
+    sensors.status()
+    GLib.MainLoop().run()

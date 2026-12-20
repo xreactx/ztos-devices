@@ -1,0 +1,11 @@
+[Unit]
+Description=Rotation, automatic brightness and proximity for the shell
+After=hexagonrpcd-sdsp.service dbus.service
+
+[Service]
+ExecStart=/usr/local/libexec/sensor-bridge
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

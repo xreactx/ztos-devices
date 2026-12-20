@@ -11,6 +11,7 @@
 #              counts it as a failed try and gives up on the slot after 7
 #   81voltd    the IMS data service: brings up the carrier's "ims" connection
 #              when the modem asks for it, which VoLTE needs (postmarketOS)
+#   hexagonrpcd  gives the sensor processor its settings and calibration files
 # They are compiled from pinned commits in a throwaway Arch Linux
 # ARM root (under qemu, in a user namespace: no sudo), and installed into
 # this device's overlay under /usr/local, with their systemd units.
@@ -29,6 +30,7 @@ PD_MAPPER=34ae9570a7ab
 TQFTPSERV=eb4b9a04ff92
 QBOOTCTL=39a6e6daaf02
 VOLTD=41925112e607
+HEXAGONRPC=3702396f3ef6
 
 mkdir -p "$WORK"
 cat > "$WORK/inner.sh" <<EOF
@@ -66,6 +68,9 @@ cd /src/tqftpserv && meson setup b --prefix=/usr/local -Dsystemd-unit-prefix=/us
 cd /src/qbootctl && meson setup b --prefix=/usr/local >/dev/null && ninja -C b >/dev/null && install -Dm755 b/qbootctl /out/usr/local/bin/qbootctl
 git clone -q https://gitlab.postmarketos.org/modem/81voltd.git /src/81voltd && cd /src/81voltd && git checkout -q $VOLTD
 PKG_CONFIG_PATH=/usr/local/lib/pkgconfig meson setup b --prefix=/usr/local >/dev/null && ninja -C b >/dev/null && install -Dm755 b/81voltd /out/usr/local/bin/81voltd
+git clone -q https://github.com/linux-msm/hexagonrpc.git /src/hexagonrpc && cd /src/hexagonrpc && git checkout -q $HEXAGONRPC
+LDFLAGS="\$LDFLAGS -Wl,-rpath,/usr/local/lib" meson setup b --prefix=/usr/local >/dev/null && ninja -C b >/dev/null
+install -Dm755 b/hexagonrpcd/hexagonrpcd /out/usr/local/bin/hexagonrpcd; install -Dm755 b/libhexagonrpc/libhexagonrpc.so.0.5 /out/usr/local/lib/libhexagonrpc.so.0.5
 IN
 ch sh /tmp/build.sh
 EOF
@@ -73,11 +78,12 @@ unshare --map-auto --map-root-user --mount --fork --pid sh "$WORK/inner.sh"
 
 OUT=$WORK/root/out
 mkdir -p "$OVERLAY/usr/local/bin" "$OVERLAY/etc/systemd/system"
-for b in rmtfs pd-mapper tqftpserv qbootctl 81voltd qrtr-lookup qrtr-cfg; do
+for b in rmtfs pd-mapper tqftpserv qbootctl 81voltd qrtr-lookup qrtr-cfg hexagonrpcd; do
 	f=$(find "$OUT" -type f -name "$b" | head -1)
 	[ -n "$f" ] || { echo "no $b built" >&2; exit 1; }
 	install -m755 "$f" "$OVERLAY/usr/local/bin/$b"
 done
+install -Dm755 "$OUT/usr/local/lib/libhexagonrpc.so.0.5" "$OVERLAY/usr/local/lib/libhexagonrpc.so.0.5"
 # the units, as the sources write them, with /usr/local paths
 find "$OUT" -name '*.service' | while read -r u; do
 	install -m644 "$u" "$OVERLAY/etc/systemd/system/$(basename "$u")"

@@ -1,0 +1,15 @@
+[Unit]
+Description=Files for the sensor processor (SLPI): its settings and calibration
+ConditionPathExists=/dev/fastrpc-sdsp
+
+[Service]
+ExecStart=/usr/local/bin/hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -s -R /usr/share/qcom/sdm845/OnePlus/oneplus6
+Restart=always
+RestartSec=3
+User=fastrpc
+Group=fastrpc
+# (it is refused every file it tries to write, some thousand a start)
+LogFilterPatterns=~Tried to open .* for writing
+
+[Install]
+WantedBy=multi-user.target

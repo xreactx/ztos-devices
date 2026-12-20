@@ -43,8 +43,10 @@ defaulted = ["bootimg_header_version"]
 # from linux-msm sources by build-helpers.sh into overlay/usr/local;
 # uim-select (activates the SIM) comes before ModemManager; 81voltd gives the
 # modem the "ims" connection VoLTE needs; ztoscorenetworking is modem-bridge
-# here (a drop-in): the shell, Phone and Messaging by way of ModemManager
-daemons = ["rmtfs", "pd-mapper", "tqftpserv", "bluetooth", "qbootctl-mark-successful", "uim-select", "ModemManager", "81voltd", "ztoscorenetworking"]
+# here (a drop-in): the shell, Phone and Messaging by way of ModemManager;
+# hexagonrpcd-sdsp feeds the sensor processor, sensor-bridge brings its
+# sensors to the shell
+daemons = ["rmtfs", "pd-mapper", "tqftpserv", "bluetooth", "qbootctl-mark-successful", "uim-select", "ModemManager", "81voltd", "ztoscorenetworking", "bt-address", "hexagonrpcd-sdsp", "sensor-bridge"]
 
 [ztmetro]
 # the S9 (570 ppi) is 2.5; the 6T is 402 ppi
