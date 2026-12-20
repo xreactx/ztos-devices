@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Call audio for the OnePlus 6T: while ModemManager has a call under way, the
+sound card is on its "Voice Call" profile (earpiece and bottom microphone) and
+the DSP's voice stream is open. The sound itself goes between the modem and the
+codec; preparing the PCM is what starts it (as postmarketOS's q6voiced does).
+Runs in the user's session, where PipeWire is."""
+import ctypes
+import subprocess
+import time
+
+from gi.repository import Gio, GLib
+
+VOICE_PCM = b'hw:0,6'			# VoiceMMode1
+PLAYBACK, CAPTURE = 0, 1		# snd_pcm_stream_t
+S16_LE, RW_INTERLEAVED = 2, 3
+ACTIVE = {1, 2, 4}			# dialing, ringing out, active (MMCallState)
+
+alsa = ctypes.CDLL('libasound.so.2')
+alsa.snd_strerror.restype = ctypes.c_char_p
+calls = set()
+streams = []
+before = None				# the profile to go back to
+
+
+def run(*command):
+    return subprocess.run(command, capture_output=True, text=True, timeout=10)
+
+
+def card():
+    """(name, active profile) of the sound card that has the Voice Call profile."""
+    name = None
+    found = None
+    for line in run('pactl', 'list', 'cards').stdout.splitlines():
+        line = line.strip()
+        if line.startswith('Name: '):
+            name, found = line[6:], False
+        elif line.startswith('Voice Call:'):
+            found = True
+        elif line.startswith('Active Profile: ') and found:
+            return name, line[16:]
+    return None, None
+
+
+def open_stream(direction):
+    """Open and prepare the voice PCM. No data ever goes through it: the
+    driver refuses reads and writes."""
+    pcm = ctypes.c_void_p()
+    err = alsa.snd_pcm_open(ctypes.byref(pcm), VOICE_PCM, direction, 0)
+    if err >= 0:
+        # 1 channel, 8 kHz, no resampling, 40 ms; this prepares it too
+        err = alsa.snd_pcm_set_params(pcm, S16_LE, RW_INTERLEAVED, 1, 8000, 0, 40000)
+        if err < 0:
+            alsa.snd_pcm_close(pcm)
+    if err < 0:
+        print('voice stream %d: %s' % (direction, alsa.snd_strerror(err).decode()), flush=True)
+        return
+    streams.append(pcm)
+
+
+def start():
+    global before
+    name, profile = card()
+    if name and profile != 'Voice Call':
+        before = profile
+        result = run('pactl', 'set-card-profile', name, 'Voice Call')
+        if result.returncode:
+            print('profile:', result.stderr.strip(), flush=True)
+    time.sleep(0.2)
+    open_stream(CAPTURE)
+    open_stream(PLAYBACK)
+    print('call audio on, %d streams' % len(streams), flush=True)
+
+
+def stop():
+    while streams:
+        alsa.snd_pcm_close(streams.pop())
+    name, profile = card()
+    if name and profile == 'Voice Call':
+        run('pactl', 'set-card-profile', name, before or 'HiFi')
+    print('call audio off', flush=True)
+
+
+def changed(_bus, _sender, path, _interface, _signal, args):
+    had = bool(calls)
+    if args.unpack()[1] in ACTIVE:
+        calls.add(path)
+    else:
+        calls.discard(path)
+    if calls and not had:
+        start()
+    elif had and not calls:
+        stop()
+
+
+def modem_gone(*_):
+    if calls:
+        calls.clear()
+        stop()
+
+
+if __name__ == '__main__':
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    bus.signal_subscribe('org.freedesktop.ModemManager1', 'org.freedesktop.ModemManager1.Call',
+                         'StateChanged', None, None, Gio.DBusSignalFlags.NONE, changed)
+    Gio.bus_watch_name_on_connection(bus, 'org.freedesktop.ModemManager1',
+                                     Gio.BusNameWatcherFlags.NONE, None, modem_gone)
+    GLib.MainLoop().run()

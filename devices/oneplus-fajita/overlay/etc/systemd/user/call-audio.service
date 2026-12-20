@@ -1,0 +1,11 @@
+[Unit]
+Description=Call audio: the sound card and the DSP's voice stream during calls
+After=pipewire.service wireplumber.service
+
+[Service]
+ExecStart=/usr/local/libexec/call-audio
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
