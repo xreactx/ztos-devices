@@ -1,3 +1,34 @@
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 5518709..1398185 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -52,6 +52,10 @@ public:
+ 
+ 	const Size &patternSize() { return patternSize_; }
+ 
++	/* A colour filter in blocks of 2x2 pixels, for packed 10 bit RGGB */
++	void setQuadBayer(bool quad) { quadBayer_ = quad; }
++	bool quadBayer() const { return quadBayer_; }
++
+ 	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1);
+ 	void setWindow(const Rectangle &window);
+ 	void startFrame(uint32_t frame);
+@@ -103,6 +107,7 @@ private:
+ 	void statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats);
+ 
+ 	void processBayerFrame2(MappedFrameBuffer &in);
++	void processQuadBayerFrame10P(MappedFrameBuffer &in);
+ 
+ 	processFrameFn processFrame_;
+ 
+@@ -120,6 +125,7 @@ private:
+ 	unsigned int xShift_;
+ 	unsigned int stride_;
+ 	unsigned int sumShift_;
++	bool quadBayer_ = false;
+ 
+ 	std::vector<SwIspStats> stats_;
+ 	SharedMemObject<SwIspStats> sharedStats_;
 diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
 index 9457d62..296b184 100644
 --- a/src/ipa/libipa/camera_sensor_helper.cpp
@@ -76,3 +107,137 @@ index 2804315..7615005 100644
  		{ "imx477", {
  			.unitCellSize = { 1550, 1550 },
  			.testPatternModes = {},
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index 0b641a5..c95556d 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -80,10 +80,43 @@ float apply_contrast(float value)
+ 		return 1.0 - 0.5 * pow((1.0 - value) / 0.5, contrastExp);
+ }
+ 
++#if defined(QUAD_BAYER)
++/*
++ * The colour filter covers blocks of 2x2 pixels: the mean of each block is one
++ * pixel of an ordinary Bayer image half as wide and half as high.
++ */
++float block(vec2 b)
++{
++	vec2 p = b * 2.0;
++	vec2 x = (floor(BPP * (p.x + vec2(0.0, 1.0)) + 0.02)) * tex_step.x;
++	vec2 y = (p.y + vec2(0.0, 1.0)) * tex_step.y;
++
++	return (texture2D(tex_y, vec2(x[0], y[0])).r +
++		texture2D(tex_y, vec2(x[1], y[0])).r +
++		texture2D(tex_y, vec2(x[0], y[1])).r +
++		texture2D(tex_y, vec2(x[1], y[1])).r) * 0.25;
++}
++#endif
++
+ void main(void)
+ {
+ 	vec3 rgb;
+ 
++#if defined(QUAD_BAYER)
++	vec2 b = floor(textureOut * tex_size * 0.5);
++	vec2 alternate = mod(b + tex_bayer_first_red, 2.0);
++	bool even_col = alternate.x < 1.0;
++	bool even_row = alternate.y < 1.0;
++	float C = block(b);
++	vec4 patterns;
++
++	patterns.x = (block(b + vec2(0.0, -1.0)) + block(b + vec2(0.0, 1.0))) * 0.5;
++	patterns.y = (block(b + vec2(-1.0, 0.0)) + block(b + vec2(1.0, 0.0))) * 0.5;
++	patterns.z = (patterns.x + patterns.y) * 0.5;
++	patterns.w = (block(b + vec2(-1.0, -1.0)) + block(b + vec2(1.0, -1.0)) +
++		      block(b + vec2(-1.0, 1.0)) + block(b + vec2(1.0, 1.0))) * 0.25;
++#else
++
+ 	/*
+ 	 * center_bytes holds the coordinates of the MS byte of the pixel
+ 	 * being sampled on the [0, stride-1/height-1] range.
+@@ -217,6 +250,7 @@ void main(void)
+ 		/* .z = (D0 + D3) / 2.0, .w = (D1 + D2) / 2.0 */
+ 	patterns.w = (patterns.z + patterns.w) * 0.5;
+ 	patterns.z = (patterns.x + patterns.y) * 0.5;
++#endif
+ 
+ 	rgb = even_col ?
+ 		(even_row ?
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 02651fe..7a280b9 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -231,6 +231,8 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 			fragmentShaderData = bayer_1x_packed_frag;
+ 			vertexShaderData = identity_vert;
+ 			shaderStridePixels_ = width_;
++			if (stats_->quadBayer())
++				egl_.pushEnv(shaderEnv, "#define QUAD_BAYER");
+ 		}
+ 		break;
+ 	case libcamera::formats::SBGGR12_CSI2P:
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index c73a16c..f6e265f 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -105,6 +105,8 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 		return;
+ 	}
+ 	stats->statsReady.connect(this, &SoftwareIsp::statsReady);
++	/* Its driver names the plain Bayer order of the blocks (GPU path only) */
++	stats->setQuadBayer(sensor->model() == "imx371");
+ 
+ #if HAVE_DEBAYER_EGL
+ 	const GlobalConfiguration &configuration = cm._d()->configuration();
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 7fb77ce..d6ff601 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -509,6 +509,12 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+ 		sumShift_ = 0;
+ 		processFrame_ = &SwStatsCpu::processBayerFrame2;
+ 
++		if (quadBayer_) {
++			if (bitDepth != 10 || bayerFormat.order != BayerFormat::RGGB)
++				return -EINVAL;
++			processFrame_ = &SwStatsCpu::processQuadBayerFrame10P;
++		}
++
+ 		switch (bayerFormat.order) {
+ 		case BayerFormat::BGGR:
+ 		case BayerFormat::GRBG:
+@@ -594,6 +600,34 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ 	}
+ }
+ 
++/* One pixel of each colour from every second 4x4 block in both directions */
++void SwStatsCpu::processQuadBayerFrame10P(MappedFrameBuffer &in)
++{
++	const uint8_t *base = in.planes()[0].data();
++	const unsigned int left = (window_.x & ~3) * 5 / 4;
++	const unsigned int widthInBytes = (window_.width & ~7) * 5 / 4;
++	SwIspStats &stats = stats_[0];
++
++	for (unsigned int y = 0; y + 8 <= window_.height; y += 8) {
++		const uint8_t *src0 = base + ((window_.y & ~3) + y) * stride_ + left;
++		const uint8_t *src2 = src0 + 2 * stride_;
++
++		SWSTATS_START_LINE_STATS(uint8_t)
++
++		for (unsigned int x = 0; x < widthInBytes; x += 10) {
++			/* RRGG over GGBB */
++			r = src0[x];
++			g = src0[x + 2];
++			g2 = src2[x];
++			b = src2[x + 2];
++			g = (g + g2) / 2;
++			SWSTATS_ACCUMULATE_LINE_STATS(1)
++		}
++
++		SWSTATS_FINISH_LINE_STATS()
++	}
++}
++
+ /**
+  * \brief Calculate statistics for a frame in one go
+  * \param[in] frame The frame number
