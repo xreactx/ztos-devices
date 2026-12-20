@@ -46,7 +46,7 @@ defaulted = ["bootimg_header_version"]
 # here (a drop-in): the shell, Phone and Messaging by way of ModemManager;
 # hexagonrpcd-sdsp feeds the sensor processor, sensor-bridge brings its
 # sensors to the shell
-daemons = ["rmtfs", "pd-mapper", "tqftpserv", "bluetooth", "qbootctl-mark-successful", "uim-select", "ModemManager", "81voltd", "ztoscorenetworking", "bt-address", "hexagonrpcd-sdsp", "sensor-bridge"]
+daemons = ["rmtfs", "pd-mapper", "tqftpserv", "bluetooth", "qbootctl-mark-successful", "uim-select", "ModemManager", "81voltd", "ztoscorenetworking", "bt-address", "bt-recover", "hexagonrpcd-sdsp", "sensor-bridge"]
 
 [ztmetro]
 # the S9 (570 ppi) is 2.5; the 6T is 402 ppi

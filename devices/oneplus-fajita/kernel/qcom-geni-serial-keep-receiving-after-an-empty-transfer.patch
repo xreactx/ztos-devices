@@ -1,0 +1,23 @@
+serial: qcom-geni: keep receiving after an empty DMA transfer
+
+On "serial engine reports 0 RX bytes in!" the handler had unprepared the
+receive buffer and returned without preparing it again: nothing was received
+any more until the port was closed. On the OnePlus 6T that stopped the
+Bluetooth controller (WCN3990) while headphones were being paired.
+
+--- a/drivers/tty/serial/qcom_geni_serial.c	2026-12-20 03:12:38.573362002 +0000
++++ b/drivers/tty/serial/qcom_geni_serial.c	2026-12-20 03:12:38.597362174 +0000
+@@ -907,11 +907,9 @@
+ 	rx_in = readl(uport->membase + SE_DMA_RX_LEN_IN);
+ 	if (!rx_in) {
+ 		dev_warn(uport->dev, "serial engine reports 0 RX bytes in!\n");
+-		return;
+-	}
+-
+-	if (!drop)
++	} else if (!drop) {
+ 		handle_rx_uart(uport, rx_in);
++	}
+ 
+ 	ret = geni_se_rx_dma_prep(&port->se, port->rx_buf,
+ 				  DMA_RX_BUF_SIZE,
