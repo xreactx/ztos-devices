@@ -42,8 +42,9 @@ defaulted = ["bootimg_header_version"]
 # (marks the A/B slot booted, or the bootloader drops it after 7 tries): built
 # from linux-msm sources by build-helpers.sh into overlay/usr/local;
 # uim-select (activates the SIM) comes before ModemManager; 81voltd gives the
-# modem the "ims" connection VoLTE needs
-daemons = ["rmtfs", "pd-mapper", "tqftpserv", "bluetooth", "qbootctl-mark-successful", "uim-select", "ModemManager", "81voltd"]
+# modem the "ims" connection VoLTE needs; ztoscorenetworking is modem-bridge
+# here (a drop-in): the shell, Phone and Messaging by way of ModemManager
+daemons = ["rmtfs", "pd-mapper", "tqftpserv", "bluetooth", "qbootctl-mark-successful", "uim-select", "ModemManager", "81voltd", "ztoscorenetworking"]
 
 [ztmetro]
 # the S9 (570 ppi) is 2.5; the 6T is 402 ppi

@@ -4,6 +4,7 @@ sound card is on its "Voice Call" profile (earpiece and bottom microphone) and
 the DSP's voice stream is open. The sound itself goes between the modem and the
 codec; the PCM has to be started as well as open, for that is when the codec
 enables its SLIMbus channels (postmarketOS's q6voiced only prepares it).
+Speaker and mute are as modem-bridge's status file has them.
 Runs in the user's session, where PipeWire is."""
 import ctypes
 import subprocess
@@ -12,6 +13,10 @@ import time
 from gi.repository import Gio, GLib
 
 VOICE_PCM = b'hw:0,6'			# VoiceMMode1
+STATUS = '/run/zrn-modem/status'
+EARPIECE = 'SLIMBUS_0_RX Voice Mixer VoiceMMode1'
+SPEAKER = 'QUAT_MI2S_RX Voice Mixer VoiceMMode1'
+MIC = 'DEC7 Volume'			# 0 is silence
 PLAYBACK, CAPTURE = 0, 1		# snd_pcm_stream_t
 S16_LE, RW_INTERLEAVED = 2, 3
 ACTIVE = {1, 2, 4}			# dialing, ringing out, active (MMCallState)
@@ -21,6 +26,8 @@ alsa.snd_strerror.restype = ctypes.c_char_p
 calls = set()
 streams = []
 before = None				# the profile to go back to
+mic_level = None			# the microphone's, while it is muted
+on_speaker = False
 
 
 def run(*command):
@@ -56,8 +63,8 @@ def never_stop(pcm):
 
 
 def open_stream(direction):
-    """Open and prepare the voice PCM. No data ever goes through it: the
-    driver refuses reads and writes."""
+    """Open and start the voice PCM; 1 if it runs. No data ever goes through
+    it: the driver refuses reads and writes."""
     pcm = ctypes.c_void_p()
     err = alsa.snd_pcm_open(ctypes.byref(pcm), VOICE_PCM, direction, 0)
     if err >= 0:
@@ -65,12 +72,63 @@ def open_stream(direction):
         err = alsa.snd_pcm_set_params(pcm, S16_LE, RW_INTERLEAVED, 1, 8000, 0, 40000)
         if err >= 0:
             err = never_stop(pcm)
+        if err >= 0:
+            err = alsa.snd_pcm_start(pcm)
         if err < 0:
             alsa.snd_pcm_close(pcm)
     if err < 0:
         print('voice stream %d: %s' % (direction, alsa.snd_strerror(err).decode()), flush=True)
-        return
+        return 0
     streams.append(pcm)
+    return 1
+
+
+def mixer(name, value=None):
+    """Set a control of the card; without a value, read it."""
+    if value is not None:
+        result = run('amixer', '-c0', 'cset', 'name=' + name, str(value))
+        if result.returncode:
+            print(name + ':', result.stderr.strip(), flush=True)
+        return None
+    for line in run('amixer', '-c0', 'cget', 'name=' + name).stdout.splitlines():
+        if line.strip().startswith(': values='):
+            return line.split('=')[1]
+    return None
+
+
+def mute(on):
+    global mic_level
+    if on and mic_level is None:
+        mic_level = mixer(MIC)
+        mixer(MIC, 0)
+    elif not on and mic_level is not None:
+        mixer(MIC, mic_level)
+        mic_level = None
+
+
+def speaker(on):
+    """The DSP takes the output when the streams open: closed and opened again."""
+    global on_speaker
+    close_streams()
+    on_speaker = on
+    open_streams()
+
+
+def wishes():
+    """Speaker and mute, looked at four times a second during a call."""
+    if not calls:
+        return False
+    try:
+        with open(STATUS) as f:
+            status = dict(line.rstrip('\n').split('=', 1) for line in f if '=' in line)
+    except OSError:
+        return True
+    if status.get('call', 'idle') == 'idle':
+        return True
+    if (status.get('speaker') == '1') != on_speaker:
+        speaker(not on_speaker)
+    mute(status.get('mute') == '1')
+    return True
 
 
 def start():
@@ -82,21 +140,36 @@ def start():
         if result.returncode:
             print('profile:', result.stderr.strip(), flush=True)
     time.sleep(0.2)
-    open_stream(CAPTURE)
-    open_stream(PLAYBACK)
-    started = 0
-    for pcm in streams:
-        err = alsa.snd_pcm_start(pcm)
-        if err < 0:
-            print('voice stream start:', alsa.snd_strerror(err).decode(), flush=True)
-        else:
-            started += 1
-    print('call audio on, %d of 2 streams' % started, flush=True)
+    open_streams()
+    GLib.timeout_add(250, wishes)
+
+
+def open_streams():
+    """The DSP starts with the second of the two, on the output of that moment.
+    The speaker's amplifier takes 48 kHz only, which a voice stream cannot be
+    opened with: playback opens on the earpiece and is moved over first."""
+    started = open_stream(PLAYBACK)
+    if on_speaker:
+        mixer(EARPIECE, 0)
+        mixer(SPEAKER, 1)
+    started += open_stream(CAPTURE)
+    print('call audio on, %d of 2 streams, %s'
+          % (started, 'speaker' if on_speaker else 'earpiece'), flush=True)
+
+
+def close_streams():
+    while streams:
+        alsa.snd_pcm_close(streams.pop())
+    if on_speaker:
+        mixer(SPEAKER, 0)
+        mixer(EARPIECE, 1)
 
 
 def stop():
-    while streams:
-        alsa.snd_pcm_close(streams.pop())
+    global on_speaker
+    close_streams()
+    on_speaker = False
+    mute(False)
     name, profile = card()
     if name and profile == 'Voice Call':
         run('pactl', 'set-card-profile', name, before or 'HiFi')

@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""The modem for ztOS's shell, Phone and Messaging, through ModemManager.
+
+Stands in for ztoscorenetworkingd, which speaks to the Galaxy S9's modem, and
+keeps to its interface (upstream ztmetro/modemd/ztoscorenetworkingd.c):
+  /run/ztoscorenetworking/status    key=value lines, "modem" told to the shell
+  /run/ztoscorenetworking.ctl       commands, one a line
+  /var/lib/ztoscorenetworking/      calls, and sms/log
+The status has two keys more, speaker and mute, which call-audio follows.
+No numbers or texts go to the journal."""
+import glob
+import os
+import pwd
+import stat
+import time
+
+from gi.repository import Gio, GLib, GLibUnix
+
+MM = 'org.freedesktop.ModemManager1'
+MM_PATH = '/org/freedesktop/ModemManager1'
+MODEM, GPP = MM + '.Modem', MM + '.Modem.Modem3gpp'
+VOICE, MESSAGING = MM + '.Modem.Voice', MM + '.Modem.Messaging'
+CALL, SMS = MM + '.Call', MM + '.Sms'
+NM = 'org.freedesktop.NetworkManager'
+PROPS = 'org.freedesktop.DBus.Properties'
+
+# ztOS's compatibility links lead from the ztoscorenetworking names to these
+STATUS, CTL = '/run/zrn-modem/status', '/run/zrn-modem.ctl'
+LINKS = {'/run/ztoscorenetworking/status': STATUS, '/run/ztoscorenetworking.ctl': CTL}
+DATA = '/var/lib/ztoscorenetworking'
+CALL_LOG, SMS_LOG, MMS_DIR = DATA + '/calls', DATA + '/sms/log', DATA + '/mms'
+APN_FILE = '/etc/ztoscorenetworking/apn'
+USER = 1000
+PERIOD_S = 15
+
+CALL_STATES = {1: 'dialing', 2: 'ringing', 3: 'incoming', 4: 'active', 5: 'active'}
+TERMINATED = 7
+REASON_BUSY, REASON_ERROR = 5, 6
+SMS_RECEIVED = 3
+REGISTRATION = {1: 'home', 2: 'searching', 3: 'denied', 5: 'roaming', 6: 'home', 7: 'roaming'}
+TECH = ((1 << 15, '5G'), (1 << 14, '4G'), (1 << 9, 'H+'), (7 << 6, 'H'), (1 << 5, '3G'),
+        (1 << 4, 'E'), (15 << 0, 'G'))
+
+
+def say(*words):
+    print(*words, flush=True)
+
+
+def one_line(text):
+    return ''.join(c if c >= ' ' else ' ' for c in text)
+
+
+def tell_shell(line):
+    for path in glob.glob('/run/user/*/ztmetro.ctl'):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                os.write(fd, (line + '\n').encode())
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def append(path, *fields):
+    """One line in a log, on the disk before this returns."""
+    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o640)
+    with os.fdopen(fd, 'w') as log:
+        os.fchown(fd, 0, owner().pw_gid)
+        log.write('\t'.join(str(f) for f in fields) + '\n')
+        log.flush()
+        os.fsync(fd)
+
+
+def owner():
+    return pwd.getpwuid(USER)
+
+
+def name_of(number):
+    """The contact's name, matched on the last nine digits as the apps do."""
+    digits = ''.join(c for c in number if c.isdigit())[-9:]
+    if len(digits) >= 7:
+        try:
+            with open(owner().pw_dir + '/.local/share/ztmetro/contacts', errors='replace') as contacts:
+                for line in contacts:
+                    name, *numbers = line.rstrip('\n').split('\t')[:3]
+                    if any(''.join(c for c in n if c.isdigit()).endswith(digits) for n in numbers):
+                        return name
+        except OSError:
+            pass
+    return number or 'Unknown'
+
+
+def notify(app, title, text):
+    tell_shell('notify ' + '|'.join(one_line(t).replace('|', '/')[:200] for t in (app, title, text)))
+
+
+def run(*command):
+    def done(process, result):
+        try:
+            _, _, err = process.communicate_utf8_finish(result)
+        except GLib.Error as e:
+            err = e.message
+        if not process.get_if_exited() or process.get_exit_status():
+            say(' '.join(command[:4]) + ':', (err or 'failed').strip())
+        bridge.refresh_soon()
+    process = Gio.Subprocess.new(command, Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE)
+    process.communicate_utf8_async(None, None, done)
+
+
+class Bridge:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.modem = None
+        self.status = {}
+        self.refreshing = False
+        self.screen_on = True
+        self.call = None            # object path, 'new' until the modem has made it, or 'fake'
+        self.call_state = 'idle'
+        self.call_number = ''
+        self.call_result = ''
+        self.incoming = False
+        self.since = self.answered = 0
+        self.speaker = self.mute = False
+        self.ended = set()          # calls hung up here, whose end the modem has yet to report
+        self.taking = set()         # messages being read
+
+    # ---- D-Bus
+
+    def ask(self, path, interface, method, args=None, done=None, timeout=25000, name=MM):
+        """Call a method; done(result or None, error or None) when it is over."""
+        def finished(bus, result):
+            try:
+                value, error = bus.call_finish(result).unpack(), None
+            except GLib.Error as e:
+                value, error = None, e.message
+                say(method + ':', e.message)
+            if done:
+                done(value, error)
+        self.bus.call(name, path, interface, method, args, None,
+                      Gio.DBusCallFlags.NONE, timeout, None, finished)
+
+    def get(self, path, interface, name=MM):
+        try:
+            return self.bus.call_sync(name, path, PROPS, 'GetAll', GLib.Variant('(s)', (interface,)),
+                                      None, Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+        except GLib.Error:
+            return {}
+
+    def listen(self):
+        def on(interface, signal, handler, path=None, sender=MM):
+            self.bus.signal_subscribe(sender, interface, signal, path, None, Gio.DBusSignalFlags.NONE,
+                                      lambda _b, _s, path, _i, _n, args: handler(path, *args.unpack()))
+        manager = 'org.freedesktop.DBus.ObjectManager'
+        on(manager, 'InterfacesAdded', lambda *_: self.find_modem(), MM_PATH)
+        on(manager, 'InterfacesRemoved', lambda *_: self.find_modem(), MM_PATH)
+        on(PROPS, 'PropertiesChanged', self.changed)
+        on(CALL, 'StateChanged', self.call_changed)
+        on(VOICE, 'CallAdded', self.call_added)
+        on(MESSAGING, 'Added', lambda _path, sms, received: self.sms_take(sms) if received else None)
+        on(NM, 'StateChanged', lambda *_: self.refresh_soon(), sender=NM)
+        Gio.bus_watch_name_on_connection(self.bus, MM, Gio.BusNameWatcherFlags.NONE,
+                                         lambda *_: self.find_modem(), lambda *_: self.find_modem())
+        GLib.timeout_add_seconds(PERIOD_S, self.tick)
+
+    def tick(self):
+        if self.screen_on:
+            self.refresh()
+        return True
+
+    def find_modem(self):
+        try:
+            objects = self.bus.call_sync(MM, MM_PATH, 'org.freedesktop.DBus.ObjectManager', 'GetManagedObjects',
+                                         None, None, Gio.DBusCallFlags.NO_AUTO_START, 5000, None).unpack()[0]
+        except GLib.Error:
+            objects = {}
+        modem = next((p for p, i in sorted(objects.items()) if MODEM in i), None)
+        if modem != self.modem:
+            self.modem = modem
+            say('modem:', modem or 'none')
+            if self.call and self.call != 'fake':
+                self.call_over('drop')
+        if modem and MESSAGING in objects[modem]:
+            # whatever came in while nothing here was running
+            for sms in self.get(modem, MESSAGING).get('Messages', []):
+                self.sms_take(sms)
+        if modem and not self.call:
+            for path in self.get(modem, VOICE).get('Calls', []):
+                self.call_added(modem, path)
+        self.refresh()
+
+    def changed(self, path, interface, values, _invalidated):
+        if interface == SMS and values.get('State') == SMS_RECEIVED:
+            self.sms_take(path)
+        elif path == self.modem and interface in (MODEM, GPP):
+            self.refresh_soon()
+
+    # ---- the status file
+
+    def refresh_soon(self):
+        if not self.refreshing:
+            self.refreshing = True
+            GLib.timeout_add(250, self.refresh)
+
+    def refresh(self):
+        self.refreshing = False
+        new = {'sim': '?', 'operator': '', 'bars': -1, 'registered': 'none', 'tech': '', 'airplane': 0,
+               'data': 0, 'data_on': int(os.path.exists(DATA + '/data_on')), 'ip': ''}
+        modem = self.get(self.modem, MODEM) if self.modem else {}
+        if modem:
+            gpp = self.get(self.modem, GPP)
+            state, lock = modem.get('State', 0), modem.get('UnlockRequired', 0)
+            registered = REGISTRATION.get(gpp.get('RegistrationState'), 'none')
+            on_air = registered in ('home', 'roaming')
+            if state == -1:
+                new['sim'] = 'absent' if modem.get('StateFailedReason') == 2 else 'error'
+            elif state == 2:
+                new['sim'] = {2: 'pin', 4: 'puk'}.get(lock, 'error')
+            else:
+                new['sim'] = 'ready'
+            new['registered'] = registered
+            new['airplane'] = int(modem.get('PowerState') in (1, 2))
+            if on_air:
+                access = modem.get('AccessTechnologies', 0)
+                new['operator'] = one_line(gpp.get('OperatorName', ''))
+                new['tech'] = next((name for bits, name in TECH if access & bits), '')
+                new['bars'] = min(5, (modem.get('SignalQuality', (0, False))[0] + 19) // 20)
+        # (not the modem's own word: it is "connected" for VoLTE alone)
+        new['wifi_bars'], new['data'] = self.links()
+        new['data_held'] = 0
+        self.publish(new)
+        return False
+
+    def links(self):
+        """Wi-Fi's bars (0 to 3, or -1 without a link), and whether mobile data is up."""
+        bars, data = -1, 0
+        for device in self.get('/org/freedesktop/NetworkManager', NM, NM).get('AllDevices', []):
+            props = self.get(device, NM + '.Device', NM)
+            if props.get('DeviceType') == 8:
+                data |= int(props.get('State') == 100)
+            elif props.get('DeviceType') == 2:
+                point = self.get(device, NM + '.Device.Wireless', NM).get('ActiveAccessPoint', '/')
+                if point != '/':
+                    bars = min(3, self.get(point, NM + '.AccessPoint', NM).get('Strength', 0) // 25)
+        return bars, data
+
+    def publish(self, new=None):
+        status = dict(self.status, **(new or {}))
+        status.update(call_result=self.call_result, call=self.call_state, call_number=one_line(self.call_number),
+                      speaker=int(self.speaker), mute=int(self.mute))
+        if status == self.status and os.path.exists(STATUS):
+            return
+        self.status = status
+        # (the owner's and root's: it has the number of the call)
+        fd = os.open(STATUS + '.new', os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o640)
+        with os.fdopen(fd, 'w') as f:
+            os.fchown(fd, 0, owner().pw_gid)
+            f.writelines('%s=%s\n' % item for item in status.items())
+        os.rename(STATUS + '.new', STATUS)
+        tell_shell('modem')
+
+    # ---- calls: one at a time
+
+    def call_begin(self, path, state, number, incoming):
+        self.call, self.call_state, self.call_number, self.incoming = path, state, number, incoming
+        self.call_result = ''
+        self.since, self.answered = int(time.time()), 0
+        self.speaker = self.mute = False
+        self.publish()
+        tell_shell('screen on')
+        tell_shell('call_screen')
+
+    def call_over(self, result):
+        kind = 'out' if not self.incoming else 'in' if self.answered else 'missed'
+        lasted = int(time.time()) - self.answered if self.answered else 0
+        number = self.call_number
+        if self.call != 'fake':
+            append(CALL_LOG, kind, self.since, one_line(number) or 'Unknown', lasted)
+            # (not one turned away here)
+            if kind == 'missed' and result != 'ended here':
+                notify('Phone', 'Missed call', name_of(number))
+        self.call, self.call_state, self.call_number = None, 'idle', ''
+        self.call_result = 'ended' if result == 'ended here' else result
+        self.speaker = self.mute = False
+        self.publish()
+        tell_shell('call_screen end')
+
+    def call_added(self, _modem, path):
+        state = self.get(path, CALL).get('State', 0)
+        if state == TERMINATED:
+            self.call_forget(path)
+        elif state:
+            self.call_changed(path, 0, state, 0)
+
+    def call_changed(self, path, _old, state, reason):
+        if state == TERMINATED:
+            if path == self.call:
+                self.call_over({REASON_BUSY: 'busy', REASON_ERROR: 'drop'}.get(reason, 'ended')
+                               if not self.incoming else 'ended')
+            elif path not in self.ended:
+                self.missed_second(path)
+            self.ended.discard(path)
+            self.call_forget(path)
+            return
+        name = CALL_STATES.get(state)
+        if not name or path in self.ended:
+            return
+        if not self.call:
+            props = self.get(path, CALL)
+            self.call_begin(path, name, props.get('Number', ''), props.get('Direction') == 1)
+        elif path != self.call:
+            return                  # a second call: not shown, missed when it ends
+        if name == 'active' and not self.answered:
+            self.answered = int(time.time())
+        if not self.call_number:
+            self.call_number = self.get(path, CALL).get('Number', '')
+        self.call_state = name
+        self.publish()
+
+    def missed_second(self, path):
+        props = self.get(path, CALL)
+        if props.get('Direction') == 1:
+            number = props.get('Number', '')
+            append(CALL_LOG, 'missed', int(time.time()), one_line(number) or 'Unknown', 0)
+            notify('Phone', 'Missed call', name_of(number))
+
+    def call_forget(self, path):
+        if self.modem:
+            self.ask(self.modem, VOICE, 'DeleteCall', GLib.Variant('(o)', (path,)))
+
+    def dial(self, number):
+        number = ''.join(c for c in number if c in '0123456789+*#')[:31]
+        if not number or self.call:
+            return
+        self.call_begin('new', 'dialing', number, False)
+        if not self.modem:
+            self.call_over('drop')
+            return
+
+        def started(_value, error):
+            if error and self.call not in (None, 'fake'):
+                self.call_over('drop')
+
+        def made(value, error):
+            if error:
+                started(None, error)
+            elif self.call != 'new':        # hung up already
+                self.call_forget(value[0])
+            else:
+                self.call = value[0]
+                self.ask(self.call, CALL, 'Start', None, started, 60000)
+        self.ask(self.modem, VOICE, 'CreateCall',
+                 GLib.Variant('(a{sv})', ({'number': GLib.Variant('s', number)},)), made)
+
+    def answer(self):
+        if self.call_state != 'incoming':
+            return
+        if self.call == 'fake':
+            self.answered, self.call_state = int(time.time()), 'active'
+            self.publish()
+        else:
+            self.ask(self.call, CALL, 'Accept')
+
+    def hangup(self):
+        """Over at once for the person; if the modem refuses, it comes back."""
+        path = self.call
+        if not path:
+            return
+        self.call_over('ended here')
+        if not path.startswith('/'):
+            return
+        self.ended.add(path)
+
+        def hung_up(_value, error):
+            if error:
+                self.ended.discard(path)
+                state = self.get(path, CALL).get('State', TERMINATED)
+                if state != TERMINATED:
+                    self.call_changed(path, 0, state, 0)
+        self.ask(path, CALL, 'Hangup', None, hung_up)
+
+    # ---- messages
+
+    def sms_take(self, path):
+        """Into the log, then off the modem, whose store is small."""
+        props = self.get(path, SMS)
+        if props.get('State') != SMS_RECEIVED or path in self.taking:
+            return                  # (a part of a long one: it says when it is whole)
+        self.taking.add(path)
+        number, text, data = props.get('Number', ''), props.get('Text', ''), bytes(props.get('Data', b''))
+        try:
+            if not text and data:
+                os.makedirs(MMS_DIR, mode=0o700, exist_ok=True)
+                with open('%s/%d' % (MMS_DIR, time.time_ns()), 'wb') as f:
+                    f.write(data)
+                text = '(A picture or group message, which this phone cannot show yet)'
+            flat = text.replace('\\', '\\\\').replace('\r\n', '\n').replace('\n', '\\n')
+            append(SMS_LOG, 'in', int(time.time()), one_line(number) or 'Unknown', one_line(flat))
+        except OSError as e:
+            say('message not saved, left on the modem:', e.strerror)
+            self.taking.discard(path)
+            return
+        say('a message came in')
+        notify('Messaging', name_of(number), text)
+        self.ask(self.modem, MESSAGING, 'Delete', GLib.Variant('(o)', (path,)),
+                 lambda *_: self.taking.discard(path))
+
+    def sms_send(self, number, text):
+        def over(error, path=None):
+            append(SMS_LOG, 'out', int(time.time()), one_line(number), 'failed' if error else 'ok')
+            say('message sent' if not error else 'message not sent')
+            tell_shell('modem')
+            if path:
+                self.ask(self.modem, MESSAGING, 'Delete', GLib.Variant('(o)', (path,)))
+
+        def made(value, error):
+            if error:
+                over(error)
+            else:
+                self.ask(value[0], SMS, 'Send', None, lambda _v, e: over(e, value[0]), 120000)
+        if not self.modem or not text:
+            over('no modem')
+            return
+        self.ask(self.modem, MESSAGING, 'Create', GLib.Variant(
+            '(a{sv})', ({'number': GLib.Variant('s', number), 'text': GLib.Variant('s', text)},)), made)
+
+    # ---- the radio and mobile data
+
+    def airplane(self, on):
+        if not self.modem:
+            return
+        power = GLib.Variant('(u)', (2 if on else 3,))
+        enable = GLib.Variant('(b)', (not on,))
+        steps = [('Enable', enable), ('SetPowerState', power)]
+        if not on:
+            steps.reverse()
+
+        def step(*_):
+            if steps:
+                self.ask(self.modem, MODEM, *steps.pop(0), step, 60000)
+            else:
+                self.refresh()
+                if not on and os.path.exists(DATA + '/data_on'):
+                    self.data(True)
+        step()
+
+    def connection(self):
+        """The mobile network's profile in NetworkManager, or None."""
+        out = Gio.Subprocess.new(['nmcli', '-t', '-f', 'TYPE,UUID', 'connection'], Gio.SubprocessFlags.STDOUT_PIPE)
+        for line in (out.communicate_utf8(None, None)[1] or '').splitlines():
+            if line.startswith('gsm:'):
+                return line[4:]
+        return None
+
+    def data(self, on):
+        mark = DATA + '/data_on'
+        if on:
+            os.makedirs(DATA, exist_ok=True)
+            open(mark, 'w').close()
+        elif os.path.exists(mark):
+            os.unlink(mark)
+        uuid = self.connection()
+        if uuid:
+            run('nmcli', 'connection', 'modify', uuid, 'connection.autoconnect', 'yes' if on else 'no')
+            run('nmcli', '--wait', '60', 'connection', 'up' if on else 'down', uuid)
+        elif on:
+            # (no access point set: NetworkManager finds the carrier's own)
+            run('nmcli', 'connection', 'add', 'type', 'gsm', 'con-name', 'Mobile', 'ifname', '*',
+                'gsm.auto-config', 'yes')
+        self.refresh()
+
+    def apn(self):
+        """Settings wrote a new access point: "key = value" lines."""
+        values = {}
+        try:
+            with open(APN_FILE) as f:
+                for line in f:
+                    key, equals, value = line.partition('=')
+                    if equals:
+                        values[key.strip()] = value.strip()
+        except OSError:
+            return
+        uuid = self.connection()
+        if uuid and values.get('apn'):
+            run('nmcli', 'connection', 'modify', uuid, 'gsm.auto-config', 'no', 'gsm.apn', values['apn'],
+                'gsm.username', values.get('user', ''), 'gsm.password', values.get('password', ''))
+            if os.path.exists(DATA + '/data_on'):
+                GLib.timeout_add_seconds(2, lambda: self.data(True))
+
+    # ---- the control pipe
+
+    def command(self, line):
+        word, _, rest = line.partition(' ')
+        if word not in ('sms', 'smse', 'call', 'dtmf', 'screen', 'fake_ring'):
+            say('asked:', line[:40])
+        if word == 'call':
+            self.dial(rest)
+        elif word == 'fake_ring' and not self.call:     # to look at the call screen
+            self.call_begin('fake', 'incoming', rest[:31], True)
+        elif word == 'answer':
+            self.answer()
+        elif word in ('hangup', 'fake_end'):
+            self.hangup()
+        elif word in ('speaker', 'mute') and rest in ('on', 'off'):
+            if self.call:
+                setattr(self, word, rest == 'on')
+                self.publish()
+        elif word == 'dtmf':
+            if rest and rest[0] in '0123456789*#' and self.call_state == 'active' and self.call != 'fake':
+                self.ask(self.call, CALL, 'SendDtmf', GLib.Variant('(s)', (rest[0],)))
+        elif word in ('sms', 'smse'):
+            number, _, text = rest.partition(' ')
+            if word == 'smse':
+                text = unescape(text)
+            if number:
+                self.sms_send(number, text)
+        elif word == 'airplane' and rest in ('on', 'off'):
+            self.airplane(rest == 'on')
+        elif word == 'data' and rest in ('on', 'off'):
+            self.data(rest == 'on')
+        elif word == 'apn':
+            self.apn()
+        elif word == 'screen':
+            self.screen_on = rest != 'off'
+            if self.screen_on:
+                self.refresh_soon()
+        elif word == 'refresh':
+            self.status = {}
+            self.refresh()
+
+
+def unescape(text):
+    out, rest = [], iter(text)
+    for c in rest:
+        if c == '\\':
+            c = next(rest, '\\')
+            c = {'n': '\n', 't': '\t'}.get(c, c)
+        out.append(c)
+    return ''.join(out)
+
+
+def control_pipe():
+    os.makedirs(os.path.dirname(STATUS), mode=0o755, exist_ok=True)
+    try:
+        os.unlink(CTL)
+    except FileNotFoundError:
+        pass
+    # the phone's owner may dial and send messages with it; other accounts not
+    os.mkfifo(CTL, 0o600)
+    os.chown(CTL, 0, owner().pw_gid)
+    os.chmod(CTL, 0o620)
+    for link, target in LINKS.items():
+        os.makedirs(os.path.dirname(link), mode=0o755, exist_ok=True)
+        if not os.path.islink(link) or os.readlink(link) != target:
+            if os.path.lexists(link):
+                os.unlink(link)
+            os.symlink(target, link)
+    # (read and write: the pipe never sees its last writer go)
+    fd = os.open(CTL, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+    left = bytearray()
+
+    def readable(*_):
+        try:
+            left.extend(os.read(fd, 65536))
+        except BlockingIOError:
+            return True
+        while b'\n' in left:
+            end = left.index(b'\n')
+            line = left[:end].decode(errors='replace')
+            del left[:end + 1]
+            try:
+                bridge.command(line)
+            except Exception as e:      # one bad command is not the end of the phone
+                say('command:', type(e).__name__, e)
+        if len(left) > 16384:
+            left.clear()
+        return True
+    GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, fd, GLib.IOCondition.IN, readable)
+
+
+if __name__ == '__main__':
+    os.umask(0o022)
+    bridge = Bridge()
+    control_pipe()
+    bridge.listen()
+    bridge.find_modem()
+    GLib.MainLoop().run()
