@@ -1,0 +1,16 @@
+diff --git a/drivers/rpmsg/qcom_glink_native.c b/drivers/rpmsg/qcom_glink_native.c
+index cb1d3008b..28c19fb37 100644
+--- a/drivers/rpmsg/qcom_glink_native.c
++++ b/drivers/rpmsg/qcom_glink_native.c
+@@ -1006,8 +1006,9 @@ static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail)
+ 
+ 		qcom_glink_rx_done(glink, channel, intent);
+ 
+-		pm_wakeup_ws_event(channel->ept.rpdev->dev.power.wakeup, 0,
+-				   true);
++		if (channel->ept.rpdev)
++			pm_wakeup_ws_event(channel->ept.rpdev->dev.power.wakeup, 0,
++					   true);
+ 	}
+ 
+ advance_rx:

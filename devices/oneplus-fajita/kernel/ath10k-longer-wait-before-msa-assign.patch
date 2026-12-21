@@ -1,0 +1,34 @@
+diff --git a/drivers/net/wireless/ath/ath10k/qmi.c b/drivers/net/wireless/ath/ath10k/qmi.c
+index e7f90fd9e..a46005bcb 100644
+--- a/drivers/net/wireless/ath/ath10k/qmi.c
++++ b/drivers/net/wireless/ath/ath10k/qmi.c
+@@ -29,6 +29,10 @@
+ #define SMEM_IMAGE_VERSION_ENTRY_SIZE	128
+ #define SMEM_IMAGE_VERSION_NAME_SIZE	75
+ 
++static unsigned int msa_xpu_delay_ms = 250;
++module_param(msa_xpu_delay_ms, uint, 0644);
++MODULE_PARM_DESC(msa_xpu_delay_ms, "wait between the MSA mem info response and the MSA hyp-assign (upstream: 20)");
++
+ static int ath10k_qmi_map_msa_permission(struct ath10k_qmi *qmi,
+ 					 struct ath10k_msa_mem_info *mem_info)
+ {
+@@ -839,13 +843,17 @@ static void ath10k_qmi_event_server_arrive(struct ath10k_qmi *qmi)
+ 	 * and the XPU update to prevent SDM845 from crashing due to a security
+ 	 * violation, when running MPSS.AT.4.0.c2-01184-SDM845_GEN_PACK-1.
+ 	 */
+-	msleep(20);
++	ath10k_info(ar, "qmi msa: waiting %u ms before the hyp-assign\n", msa_xpu_delay_ms);
++	msleep(msa_xpu_delay_ms);
+ 
++	ath10k_info(ar, "qmi msa: hyp-assign start\n");
+ 	ret = ath10k_qmi_setup_msa_permissions(qmi);
++	ath10k_info(ar, "qmi msa: hyp-assign done (%d)\n", ret);
+ 	if (ret)
+ 		return;
+ 
+ 	ret = ath10k_qmi_msa_ready_send_sync_msg(qmi);
++	ath10k_info(ar, "qmi msa: msa ready sent (%d)\n", ret);
+ 	if (ret)
+ 		goto err_setup_msa;
+ 
