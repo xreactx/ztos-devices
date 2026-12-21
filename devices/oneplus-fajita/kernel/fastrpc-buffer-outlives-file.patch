@@ -1,0 +1,78 @@
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 1080f9acf..877b3c5eb 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -191,6 +191,8 @@ struct fastrpc_buf_overlap {
+ 
+ struct fastrpc_buf {
+ 	struct fastrpc_user *fl;
++	/* kept here: the buffer can outlive fl (freed after the file is closed) */
++	const struct fastrpc_soc_data *soc_data;
+ 	struct dma_buf *dmabuf;
+ 	struct device *dev;
+ 	void *virt;
+@@ -412,10 +414,17 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
+ 	return ret;
+ }
+ 
++static dma_addr_t fastrpc_buf_dma_addr(struct fastrpc_buf *buf)
++{
++	if (!buf->soc_data->sid_pos)
++		return 0;
++	return buf->dma_addr & GENMASK_ULL(buf->soc_data->sid_pos - 1, 0);
++}
++
+ static void fastrpc_buf_free(struct fastrpc_buf *buf)
+ {
+ 	dma_free_coherent(buf->dev, buf->size, buf->virt,
+-			  fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr));
++			  fastrpc_buf_dma_addr(buf));
+ 	kfree(buf);
+ }
+ 
+@@ -433,6 +442,7 @@ static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
+ 	mutex_init(&buf->lock);
+ 
+ 	buf->fl = fl;
++	buf->soc_data = fl->cctx->soc_data;
+ 	buf->virt = NULL;
+ 	buf->dma_addr = 0;
+ 	buf->size = size;
+@@ -708,7 +718,7 @@ static int fastrpc_dma_buf_attach(struct dma_buf *dmabuf,
+ 		return -ENOMEM;
+ 
+ 	ret = dma_get_sgtable(buffer->dev, &a->sgt, buffer->virt,
+-			      fastrpc_ipa_to_dma_addr(buffer->fl->cctx, buffer->dma_addr),
++			      fastrpc_buf_dma_addr(buffer),
+ 			      buffer->size);
+ 	if (ret < 0) {
+ 		dev_err(buffer->dev, "failed to get scatterlist from DMA API\n");
+@@ -758,7 +768,7 @@ static int fastrpc_mmap(struct dma_buf *dmabuf,
+ 	dma_resv_assert_held(dmabuf->resv);
+ 
+ 	return dma_mmap_coherent(buf->dev, vma, buf->virt,
+-				 fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr), size);
++				 fastrpc_buf_dma_addr(buf), size);
+ }
+ 
+ static const struct dma_buf_ops fastrpc_dma_buf_ops = {
+@@ -1598,8 +1608,18 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
+ 		fastrpc_context_put(ctx);
+ 	}
+ 
+-	list_for_each_entry_safe(map, m, &fl->maps, node)
++	/*
++	 * A call still in flight can hold a map past this point: unlink it
++	 * now so that its last put does not lock fl after it is freed.
++	 */
++	list_for_each_entry_safe(map, m, &fl->maps, node) {
++		spin_lock(&fl->lock);
++		list_del_init(&map->node);
++		if (!(map->attr & FASTRPC_ATTR_SECUREMAP))
++			map->fl = NULL;
++		spin_unlock(&fl->lock);
+ 		fastrpc_map_put(map);
++	}
+ 
+ 	list_for_each_entry_safe(buf, b, &fl->mmaps, node) {
+ 		list_del(&buf->node);
