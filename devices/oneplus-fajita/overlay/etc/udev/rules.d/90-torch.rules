@@ -1,0 +1,2 @@
+# the rear flash LEDs (white and yellow, leds-qcom-flash) as a torch: the shell, in group video, switches them
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="white:flash|yellow:flash", RUN+="/usr/bin/chgrp video /sys%p/brightness", RUN+="/usr/bin/chmod g+w /sys%p/brightness"
