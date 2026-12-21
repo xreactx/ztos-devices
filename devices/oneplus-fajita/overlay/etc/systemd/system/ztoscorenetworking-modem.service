@@ -1,0 +1,11 @@
+# The Galaxy S9's modem start (Samsung's cbd), which this phone does not have:
+# its modem is ModemManager's. Replaced rather than dropped in because the
+# original is After=multi-user.target, and ztoscorenetworking (wanted by
+# multi-user.target) is After= this one: an ordering cycle that made systemd
+# drop ztoscorenetworking from every boot (started ~25 s late by ztoscoru).
+[Unit]
+Description=Modem: Samsung's boot daemon (not on this phone)
+ConditionPathExists=/dev/umts_router
+
+[Service]
+ExecStart=/usr/local/sbin/ztoscorenetworking-modem
