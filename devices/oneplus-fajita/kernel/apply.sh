@@ -19,5 +19,10 @@ done
 c=config-postmarketos-qcom-sdm845.aarch64
 if ! grep -q WCN3990_BT $c; then
 	sed -i 's/^CONFIG_SND_SOC_WCD934X=m$/&\nCONFIG_SND_SOC_WCN3990_BT=m/' $c
-	sed -i "s|^[0-9a-f]*  $c\$|$(sha512sum $c)|" APKBUILD
 fi
+# Landlock: CONFIG_LSM lists it, but it was not built. pacman 7's download
+# sandbox needs it, and without it every download (installs, updates) fails.
+if grep -q '^# CONFIG_SECURITY_LANDLOCK is not set$' $c; then
+	sed -i 's/^# CONFIG_SECURITY_LANDLOCK is not set$/CONFIG_SECURITY_LANDLOCK=y/' $c
+fi
+sed -i "s|^[0-9a-f]*  $c\$|$(sha512sum $c)|" APKBUILD
