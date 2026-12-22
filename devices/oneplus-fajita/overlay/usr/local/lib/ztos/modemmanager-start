@@ -1,0 +1,10 @@
+#!/bin/sh
+# Start ModemManager 1.24.2 with upstream's netlink use-after-free fix
+# (9317cbc4, not in any 1.24 release): it crashed now and then when mobile
+# data was connected again while already connected. Only over the 1.24.2 that
+# Arch Linux ARM installs, whose plugins it shares; with any other version
+# (a later one has the fix) the packaged daemon runs as usual.
+case "$(/usr/bin/ModemManager --version 2>/dev/null | head -1)" in
+"ModemManager 1.24.2"*) [ -x /usr/local/sbin/ModemManager ] && exec /usr/local/sbin/ModemManager "$@" ;;
+esac
+exec /usr/bin/ModemManager "$@"
