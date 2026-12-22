@@ -25,4 +25,11 @@ fi
 if grep -q '^# CONFIG_SECURITY_LANDLOCK is not set$' $c; then
 	sed -i 's/^# CONFIG_SECURITY_LANDLOCK is not set$/CONFIG_SECURITY_LANDLOCK=y/' $c
 fi
+# The PMIC's RTC (rtc-pm8xxx) counts from an offset only the firmware knows:
+# it reads 1970, and Linux cannot set it. Loaded as a module, it set the
+# system clock back to 1970 after systemd had restored the saved time, so
+# timers took their own stamps for "in the future" and ran again each boot.
+if grep -q '^CONFIG_RTC_HCTOSYS=y$' $c; then
+	sed -i '/^CONFIG_RTC_HCTOSYS_DEVICE=/d; s/^CONFIG_RTC_HCTOSYS=y$/# CONFIG_RTC_HCTOSYS is not set/' $c
+fi
 sed -i "s|^[0-9a-f]*  $c\$|$(sha512sum $c)|" APKBUILD
