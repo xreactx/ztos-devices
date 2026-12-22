@@ -1,0 +1,21 @@
+# ztOSCOR-U (ztOS Central Operations Register Unit): every component this
+# system brings itself, which ztoscoru starts with the system and watches.
+# The sensor hub and the sensors below are ztOSCoreSensorFramework; ztOSCOR-U
+# only starts and watches them, like the others.
+# The OnePlus 6T's copy, without the Galaxy S9's own parts: its drivers
+# (zrn-led, zrn-haptic, zrn-hotplug; the 6T's LEDs and vibration motor have
+# mainline drivers that load by themselves, zrnperfd minds the cores), its
+# Cirrus audio service and its sensor hub + sensord (the 6T's sensors come
+# from the SLPI through iio-sensor-proxy and sensor-bridge, watched below).
+#
+# kind|id|argument|title, in the order they are started.
+#
+#   module   a kernel module with no service of its own (id: its name in
+#            /sys/module; argument: what modprobe is given)
+#   unit     a systemd unit that keeps its own process alive
+#   session  a program of the user's session: watched, not started
+unit|sensor-bridge.service||Sensors: rotation, light, proximity
+unit|ztoscorenetworking-modem.service||ztOSCoreNetworking: modem
+unit|ztoscorenetworking.service||ztOSCoreNetworking: calls, messages, data
+unit|zrnperfd.service||Performance
+session|ztapps||App list
