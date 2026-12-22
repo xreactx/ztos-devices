@@ -32,4 +32,9 @@ fi
 if grep -q '^CONFIG_RTC_HCTOSYS=y$' $c; then
 	sed -i '/^CONFIG_RTC_HCTOSYS_DEVICE=/d; s/^CONFIG_RTC_HCTOSYS=y$/# CONFIG_RTC_HCTOSYS is not set/' $c
 fi
+# binderfs: Waydroid makes its binder devices there (ztconflo's contract
+# hides Waydroid without it). The binder driver itself is already built in.
+if grep -q '^# CONFIG_ANDROID_BINDERFS is not set$' $c; then
+	sed -i 's/^# CONFIG_ANDROID_BINDERFS is not set$/CONFIG_ANDROID_BINDERFS=y/' $c
+fi
 sed -i "s|^[0-9a-f]*  $c\$|$(sha512sum $c)|" APKBUILD
