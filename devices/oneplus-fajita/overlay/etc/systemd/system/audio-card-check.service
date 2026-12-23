@@ -1,0 +1,11 @@
+[Unit]
+Description=Warn if the sound card did not come at boot
+After=local-fs.target
+
+[Service]
+# (alongside the boot: multi-user.target and the slot marked good do not wait for it)
+Type=exec
+ExecStart=/usr/local/libexec/audio-card-check
+
+[Install]
+WantedBy=multi-user.target

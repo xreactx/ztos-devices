@@ -1,0 +1,46 @@
+#!/bin/bash
+# The sound card at boot: if it never came, say so.
+#
+# Now and then (1 boot in 86, 2026-12-22) the ADSP boots but its audio service
+# (APR) never registers: no "Adding APR/GPR dev", SLIMbus never registers, and
+# there is no sound card at all. Nothing plays, calls included, until the
+# phone restarts. Restarting the ADSP brought it back on such a boot, but
+# stopping a working ADSP (sound card up, speaker in use) deadlocked the
+# kernel's clock lock and with it the UFS storage, the whole phone hung
+# (2026-12-23): this only tells the user, and touches nothing.
+#
+# Normally the card is there by 16-20 s of uptime. This waits until 45 s of
+# uptime, and at least 30 s from its own start; then, with no card, it tells
+# the shell (a notification) once it is up, within two minutes.
+# AUDIO_CARD_CHECK_CARDS reads another file than /proc/asound/cards (a test).
+set -u
+cards=${AUDIO_CARD_CHECK_CARDS:-/proc/asound/cards}
+log() { echo "audio-card-check: $*"; }
+has_card() { grep -q '^ *[0-9]' "$cards" 2>/dev/null; }
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
+start=$(uptime_s)
+until has_card; do
+    now=$(uptime_s)
+    (( now >= 45 && now - start >= 30 )) && break
+    sleep 1
+done
+if has_card; then
+    log "sound card present"
+    exit 0
+fi
+log "no sound card after $(uptime_s) s: the audio DSP did not start its audio service"
+for _ in $(seq 1 120); do
+    for ctl in /run/user/*/ztmetro.ctl; do
+        [[ -p $ctl && ! -L $ctl ]] || continue
+        # (a pipe nobody reads would block: not for more than 2 s)
+        if timeout 2 bash -c 'printf "%s\n" "$1" > "$2"' _ \
+            "notify Sound|No sound|The audio chip did not start. Restart the phone to bring sound and calls back." "$ctl"; then
+            log "told the shell"
+            exit 0
+        fi
+    done
+    sleep 1
+done
+log "the shell never came up to be told"
+exit 1
