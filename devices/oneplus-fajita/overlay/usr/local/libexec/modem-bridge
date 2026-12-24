@@ -31,6 +31,9 @@ LINKS = {'/run/ztoscorenetworking/status': STATUS, '/run/ztoscorenetworking.ctl'
 DATA = '/var/lib/ztoscorenetworking'
 CALL_LOG, SMS_LOG, MMS_DIR = DATA + '/calls', DATA + '/sms/log', DATA + '/mms'
 APN_FILE = '/etc/ztoscorenetworking/apn'
+MMS_HELPER = '/usr/local/libexec/ztos-mms'
+MMS_OUT = '/run/zrn-modem/mms-out'
+MMS_MAX = 1000 * 1000
 USER = 1000
 PERIOD_S = 15
 
@@ -148,6 +151,7 @@ class Bridge:
         self.speaker = self.mute = False
         self.ended = set()          # calls hung up here, whose end the modem has yet to report
         self.taking = set()         # messages being read
+        self.mms_queue = []         # picture messages: (folder, what to do after), first is out
 
     # ---- D-Bus
 
@@ -437,6 +441,11 @@ class Bridge:
                 with open('%s/%d' % (MMS_DIR, time.time_ns()), 'wb') as f:
                     f.write(data)
                 text = '(A picture or group message, which this phone cannot show yet)'
+            elif text.startswith('MMS delivery failure') and '\nMMS:' in text:
+                # Google Fi's: the picture is held on Google's servers, for
+                # Google's own Messages app (signed in) to fetch; not here
+                text = ('(A picture or group message. Google Fi keeps these for Google\'s '
+                        'Messages app, so they cannot come to this phone.)')
             flat = text.replace('\\', '\\\\').replace('\r\n', '\n').replace('\n', '\\n')
             append(SMS_LOG, 'in', int(time.time()), one_line(number) or 'Unknown', one_line(flat))
         except OSError as e:
@@ -447,6 +456,62 @@ class Bridge:
         notify('Messaging', name_of(number), text)
         self.ask(self.modem, MESSAGING, 'Delete', GLib.Variant('(o)', (path,)),
                  lambda *_: self.taking.discard(path))
+
+    def mms_send(self, number, path, text):
+        """A picture from Messaging's own folder, sent by the helper, one at a time."""
+        def over(ok):
+            append(SMS_LOG, 'out', int(time.time()), one_line(number), 'ok' if ok else 'failed')
+            say('picture message sent' if ok else 'picture message not sent')
+            tell_shell('modem')
+
+        folder = os.path.realpath(os.path.join(owner().pw_dir, '.local/share/ztmetro/mms'))
+        picture = b''
+        if path:
+            if os.path.dirname(os.path.realpath(path)) != folder:
+                say('picture message: not from Messaging\'s folder')
+                over(False)
+                return
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+                with os.fdopen(fd, 'rb') as f:
+                    st = os.fstat(f.fileno())
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != USER or st.st_size > MMS_MAX:
+                        raise OSError(0, 'not a picture it may send')
+                    picture = f.read(MMS_MAX + 1)
+            except OSError as e:
+                say('picture message:', e.strerror or e)
+                over(False)
+                return
+        os.makedirs(MMS_OUT, mode=0o700, exist_ok=True)
+        job = os.path.join(MMS_OUT, str(time.time_ns()))
+        os.mkdir(job, 0o700)
+        with open(job + '/to', 'w') as f:
+            f.write(number + '\n')
+        with open(job + '/text', 'w') as f:
+            f.write(text)
+        if picture:
+            with open(job + '/picture', 'wb') as f:
+                f.write(picture)
+        self.mms_queue.append((job, over))
+        if len(self.mms_queue) == 1:
+            self.mms_next()
+
+    def mms_next(self):
+        if not self.mms_queue:
+            return
+        job, over = self.mms_queue[0]
+
+        def done(process, result):
+            try:
+                process.wait_finish(result)
+                ok = process.get_if_exited() and process.get_exit_status() == 0
+            except GLib.Error:
+                ok = False
+            self.mms_queue.pop(0)
+            over(ok)
+            self.mms_next()
+        process = Gio.Subprocess.new([MMS_HELPER, 'send', job], Gio.SubprocessFlags.NONE)
+        process.wait_async(None, done)
 
     def sms_send(self, number, text):
         def over(error, path=None):
@@ -537,7 +602,7 @@ class Bridge:
 
     def command(self, line):
         word, _, rest = line.partition(' ')
-        if word not in ('sms', 'smse', 'call', 'dtmf', 'screen', 'fake_ring'):
+        if word not in ('sms', 'smse', 'mmse', 'call', 'dtmf', 'screen', 'fake_ring'):
             say('asked:', line[:40])
         if word == 'call':
             self.dial(rest)
@@ -560,6 +625,13 @@ class Bridge:
                 text = unescape(text)
             if number:
                 self.sms_send(number, text)
+        elif word == 'mmse':
+            # mmse NUMBER PICTURE TEXT: PICTURE "-" for none, TEXT escaped as smse's
+            number, _, rest = rest.partition(' ')
+            path, _, text = rest.partition(' ')
+            digits = number[1:] if number.startswith('+') else number
+            if digits.isdigit() and digits.isascii() and len(number) <= 21:
+                self.mms_send(number, '' if path == '-' else path, unescape(text))
         elif word == 'airplane' and rest in ('on', 'off'):
             self.airplane(rest == 'on')
         elif word == 'data' and rest in ('on', 'off'):

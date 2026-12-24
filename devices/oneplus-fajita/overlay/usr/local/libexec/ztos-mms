@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Send one picture message (MMS) for modem-bridge, which runs this as root.
+
+    ztos-mms send DIR       DIR holds "to" (numbers, one a line), "text" and
+                            "picture" (a JPEG); DIR is removed when it is done.
+
+The exit code says what came of it: 0 the carrier took it, 1 it refused it,
+2 it could not be reached. Nothing about the message goes to the journal.
+
+The carrier's MMS server is only reachable over its own access point, which is
+not the phone's internet when Wi-Fi is on: a data link of its own is opened on
+the modem for the message (ModemManager, multiplexed beside the others),
+addressed and routed just for the server, and closed again afterwards.
+Settings: /etc/ztoscorenetworking/mms, "key = value" lines (apn, mmsc, proxy);
+without one, Google Fi's."""
+import ipaddress
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+
+CONFIG = '/etc/ztoscorenetworking/mms'
+DEFAULTS = {'apn': 'h2g2', 'mmsc': 'http://m.fi.goog/mms/wapenc', 'proxy': ''}
+MAX_BYTES = 1000 * 1000
+
+
+def say(*words):
+    print('ztos-mms:', *words, file=sys.stderr, flush=True)
+
+
+def settings():
+    values = dict(DEFAULTS)
+    try:
+        with open(CONFIG) as f:
+            for line in f:
+                key, equals, value = line.partition('=')
+                if equals and key.strip() in values:
+                    values[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return values
+
+
+# ---- the message (OMA-WAP-MMS-ENC 1.2)
+
+def uintvar(n):
+    out = [n & 0x7f]
+    n >>= 7
+    while n:
+        out.append(0x80 | (n & 0x7f))
+        n >>= 7
+    return bytes(reversed(out))
+
+
+def text_value(s):
+    b = s.encode()
+    return (b'\x7f' if b and b[0] >= 0x80 else b'') + b + b'\0'
+
+
+def part(content_type, data, name):
+    if content_type == 'text/plain':
+        ct = b'\x03\x83\x81\xea'                    # text/plain; charset=utf-8
+    elif content_type == 'image/jpeg':
+        ct = b'\x9e'
+    else:
+        ct = text_value(content_type)
+    headers = ct + b'\x8e' + text_value(name)       # Content-Location
+    return uintvar(len(headers)) + uintvar(len(data)) + headers + data
+
+
+def send_req(numbers, text, picture):
+    tid = 'T%x' % time.time_ns()
+    pdu = b'\x8c\x80' + b'\x98' + text_value(tid) + b'\x8d\x92' + b'\x89\x01\x81'
+    for n in numbers:
+        pdu += b'\x97' + text_value(n + '/TYPE=PLMN')
+    parts = []
+    if text:
+        parts.append(part('text/plain', text.encode(), 'text.txt'))
+    if picture:
+        parts.append(part('image/jpeg', picture, 'image.jpg'))
+    return pdu + b'\x84\xa3' + uintvar(len(parts)) + b''.join(parts)   # multipart/mixed
+
+
+def response_status(pdu):
+    """m-send-conf's X-Mms-Response-Status (0x80 is ok), or None."""
+    if len(pdu) < 2 or pdu[0] != 0x8c or pdu[1] != 0x81:
+        return None
+    i = 2
+    while i + 1 < len(pdu):
+        field, value = pdu[i], pdu[i + 1]
+        if field == 0x92:
+            return value
+        if field < 0x80:
+            return None
+        if value >= 0x80:
+            i += 2
+        elif value <= 30:
+            i += 2 + value
+        else:
+            end = pdu.find(b'\0', i + 1)
+            if end < 0:
+                return None
+            i = end + 1
+    return None
+
+
+# ---- the link
+
+def mmcli(*args, timeout=60):
+    r = subprocess.run(['mmcli', *args], capture_output=True, text=True, timeout=timeout)
+    if r.returncode:
+        raise OSError('mmcli %s: %s' % (args[0], (r.stderr or r.stdout).strip()[:200]))
+    return r.stdout
+
+
+def mmjson(*args):
+    return json.loads(mmcli('-J', *args))
+
+
+def ip(*args):
+    subprocess.run(['ip', *args], capture_output=True, timeout=10)
+
+
+class Link:
+    """A data link to the access point, opened for this message."""
+
+    def __init__(self, apn):
+        self.apn, self.made, self.routes = apn, None, []
+        modems = mmjson('-L').get('modem-list') or []
+        if not modems:
+            raise OSError('no modem')
+        self.modem = modems[0]
+        bearer = None
+        for path in mmjson('-m', self.modem)['modem']['generic'].get('bearers', []):
+            b = mmjson('-b', path)['bearer']
+            if (b['properties'].get('apn') == apn and b['status'].get('connected') == 'yes'
+                    and b['status'].get('interface', '--') != '--'):
+                bearer = b
+                break
+        if not bearer:
+            out = mmcli('-m', self.modem, '--create-bearer=apn=%s,ip-type=ipv6,multiplex=requested' % apn)
+            self.made = next(w for w in out.split() if '/Bearer/' in w)
+            mmcli('-b', self.made, '--connect', timeout=90)
+            bearer = mmjson('-b', self.made)['bearer']
+        self.dev = bearer['status']['interface']
+        self.dns = []
+        ip('link', 'set', self.dev, 'up')
+        for family in ('ipv6-config', 'ipv4-config'):
+            c = bearer.get(family) or {}
+            address, prefix = c.get('address', '--'), c.get('prefix', '--')
+            if address not in ('', '--') and prefix not in ('', '--'):
+                ip('addr', 'replace', '%s/%s' % (address, prefix), 'dev', self.dev,
+                   *(('nodad',) if ':' in address else ()))
+            self.dns += [d for d in c.get('dns', []) if d not in ('', '--')]
+        if not self.dns:
+            raise OSError('the access point gave no DNS servers')
+        for server in self.dns:
+            self.route(server)
+
+    def route(self, address):
+        host = '%s/%d' % (address, 128 if ':' in address else 32)
+        if host not in self.routes:
+            ip('route', 'replace', host, 'dev', self.dev, 'metric', '3000')
+            self.routes.append(host)
+
+    def resolve(self, name):
+        try:
+            ipaddress.ip_address(name)
+            return [name]
+        except ValueError:
+            pass
+        for server in self.dns:
+            for qtype in (28, 1):
+                try:
+                    found = dns_query(server, name, qtype, self.dev)
+                except OSError:
+                    continue
+                if found:
+                    return found
+        raise OSError('the MMS server\'s name was not found')
+
+    def close(self):
+        for host in self.routes:
+            ip('route', 'del', host, 'dev', self.dev)
+        if self.made:
+            try:
+                mmcli('-b', self.made, '--disconnect')
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            try:
+                mmcli('-m', self.modem, '--delete-bearer=' + self.made)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
+def dns_query(server, name, qtype, dev):
+    family = socket.AF_INET6 if ':' in server else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
+        s.settimeout(4)
+        qid = int.from_bytes(os.urandom(2), 'big')
+        question = b''.join(bytes([len(p)]) + p.encode() for p in name.rstrip('.').split('.')) + b'\0'
+        query = struct.pack('>HHHHHH', qid, 0x0100, 1, 0, 0, 0) + question + struct.pack('>HH', qtype, 1)
+        s.sendto(query, (server, 53))
+        r = s.recv(4096)
+    if len(r) < 12 or struct.unpack('>H', r[:2])[0] != qid or r[3] & 15:
+        return []
+    count, i, found = struct.unpack('>H', r[6:8])[0], len(query), []
+    for _ in range(count):
+        while i < len(r) and r[i] and r[i] < 0xc0:
+            i += r[i] + 1
+        i += 2 if i < len(r) and r[i] >= 0xc0 else 1
+        if i + 10 > len(r):
+            break
+        rtype, _cls, _ttl, length = struct.unpack('>HHIH', r[i:i + 10])
+        data = r[i + 10:i + 10 + length]
+        i += 10 + length
+        if rtype == 28 and length == 16:
+            found.append(socket.inet_ntop(socket.AF_INET6, data))
+        elif rtype == 1 and length == 4:
+            found.append(socket.inet_ntop(socket.AF_INET, data))
+    return found
+
+
+# ---- sending
+
+def post(link, url, proxy, body):
+    target = urlsplit(proxy if proxy else url)
+    if target.scheme not in ('http', 'https') or not target.hostname:
+        raise OSError('the MMS server\'s address is not a web address')
+    port = target.port or (443 if target.scheme == 'https' else 80)
+    address = link.resolve(target.hostname)[0]
+    link.route(address)
+    pin = '%s:%d:%s' % (target.hostname, port, '[%s]' % address if ':' in address else address)
+    args = ['curl', '-sS', '--max-time', '90', '--interface', link.dev, '--resolve', pin,
+            '-H', 'Content-Type: application/vnd.wap.mms-message',
+            '-H', 'Accept: */*, application/vnd.wap.mms-message, application/vnd.wap.sic',
+            '-A', 'Android-Mms/2.0', '--data-binary', '@-', '-o', '-', '-w', '\n%{http_code}']
+    if proxy:
+        args += ['--proxy', proxy]
+    args.append(url)
+    r = subprocess.run(args, input=body, capture_output=True, timeout=100)
+    out, _, code = r.stdout.rpartition(b'\n')
+    if r.returncode or not code.startswith(b'2'):
+        raise OSError('the MMS server answered %s (curl %d)' % (code.decode(errors='replace')[:3] or '-', r.returncode))
+    return out
+
+
+def send(folder):
+    with open(os.path.join(folder, 'to')) as f:
+        numbers = [n.strip() for n in f if n.strip()]
+    with open(os.path.join(folder, 'text')) as f:
+        text = f.read()
+    picture = b''
+    if os.path.exists(os.path.join(folder, 'picture')):
+        with open(os.path.join(folder, 'picture'), 'rb') as f:
+            picture = f.read(MAX_BYTES + 1)
+    if not numbers or len(picture) > MAX_BYTES or not (text or picture):
+        say('nothing that can be sent')
+        return 1
+    for n in numbers:
+        digits = n[1:] if n.startswith('+') else n
+        if len(n) > 21 or not digits.isdigit() or not digits.isascii():
+            say('not a phone number')
+            return 1
+    conf = settings()
+    body = send_req(numbers, text, picture)
+    link = None
+    try:
+        link = Link(conf['apn'])
+        answer = post(link, conf['mmsc'], conf['proxy'], body)
+    except (OSError, subprocess.TimeoutExpired, StopIteration, KeyError, ValueError) as e:
+        say('not sent:', e)
+        return 2
+    finally:
+        if link:
+            link.close()
+    status = response_status(answer)
+    if status != 0x80:
+        say('the carrier refused it: status', 'none' if status is None else hex(status))
+        return 1
+    say('sent, %d bytes' % len(body))
+    return 0
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3 or sys.argv[1] != 'send':
+        print(__doc__)
+        sys.exit(1)
+    try:
+        sys.exit(send(sys.argv[2]))
+    finally:
+        shutil.rmtree(sys.argv[2], ignore_errors=True)
