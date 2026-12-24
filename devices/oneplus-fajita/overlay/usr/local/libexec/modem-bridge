@@ -151,6 +151,7 @@ class Bridge:
         self.speaker = self.mute = False
         self.ended = set()          # calls hung up here, whose end the modem has yet to report
         self.taking = set()         # messages being read
+        self.data_retry = 0         # (monotonic) not before then: mobile data connected again
         self.mms_queue = []         # picture messages: (folder, what to do after), first is out
 
     # ---- D-Bus
@@ -194,7 +195,31 @@ class Bridge:
     def tick(self):
         if self.screen_on:
             self.refresh()
+        self.data_check()
         return True
+
+    def data_check(self):
+        """Mobile data the network has dropped is connected again. ModemManager
+        says the link is down, but NetworkManager goes on showing it as up
+        while another link (the calls' own, apn ims) still is, so it never
+        connects again by itself: the phone would have no internet off Wi-Fi."""
+        if not self.modem or self.mms_queue or time.monotonic() < self.data_retry:
+            return
+        wanted = None
+        for path in self.get('/org/freedesktop/NetworkManager', NM, NM).get('ActiveConnections', []):
+            active = self.get(path, NM + '.Connection.Active', NM)
+            if active.get('Type') == 'gsm' and active.get('State') == 2:     # activated
+                wanted = active.get('Uuid')
+        if not wanted:
+            return
+        for path in self.get(self.modem, MODEM).get('Bearers', []):
+            bearer = self.get(path, MM + '.Bearer')
+            apn = str(bearer.get('Properties', {}).get('apn', '')).lower()
+            if bearer.get('Connected') and bearer.get('Interface') and apn != 'ims':
+                return
+        say('mobile data was dropped by the network: connecting again')
+        self.data_retry = time.monotonic() + 120
+        run(('nmcli', '--wait', '60', 'connection', 'up', wanted))
 
     def find_modem(self):
         try:
