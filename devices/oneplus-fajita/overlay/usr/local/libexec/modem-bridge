@@ -11,6 +11,7 @@ No numbers or texts go to the journal."""
 import glob
 import os
 import pwd
+import re
 import signal
 import stat
 import time
@@ -485,6 +486,7 @@ class Bridge:
                 # Google's own Messages app (signed in) to fetch; not here
                 text = ('(A picture or group message. Google Fi keeps these for Google\'s '
                         'Messages app, so they cannot come to this phone.)')
+            text = fi_untag(text)
             flat = text.replace('\\', '\\\\').replace('\r\n', '\n').replace('\n', '\\n')
             append(SMS_LOG, 'in', int(time.time()), one_line(number) or 'Unknown', one_line(flat))
         except OSError as e:
@@ -692,6 +694,15 @@ class Bridge:
         elif word == 'refresh':
             self.status = {}
             self.refresh()
+
+
+FI_TAG = re.compile(r'\r?\n~[A-Za-z0-9+/_=-]{15}$')
+
+
+def fi_untag(text):
+    """Google Fi ends each text it brings with a line of its own, "~" and 15
+    letters and digits, which Google's Messages app hides: so does this."""
+    return FI_TAG.sub('', text)
 
 
 def mms_report(data):
