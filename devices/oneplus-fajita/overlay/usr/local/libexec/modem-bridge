@@ -103,6 +103,18 @@ def notify(app, title, text):
     tell_shell('notify ' + '|'.join(one_line(t).replace('|', '/')[:200] for t in (app, title, text)))
 
 
+def notify_text(number, title, text):
+    """a text's notification: answered from its banner when the number takes
+    replies (the shell's notifyr), only told when the sender is a name"""
+    digits = (number or '').lstrip('+')
+    if digits.isdigit() and digits.isascii() and len(number) < 32 and number.count('+') <= 1 \
+            and not number[1:].count('+'):
+        tell_shell('notifyr ' + number + '|' + '|'.join(
+            one_line(t).replace('|', '/')[:200] for t in ('Messaging', title, text)))
+    else:
+        notify('Messaging', title, text)
+
+
 def phone_apps():
     """The Phone app's processes, but for a call screen of the shell's own."""
     pids = []
@@ -494,7 +506,7 @@ class Bridge:
             self.taking.discard(path)
             return
         say('a message came in')
-        notify('Messaging', name_of(number), text)
+        notify_text(number, name_of(number), text)
         self.ask(self.modem, MESSAGING, 'Delete', GLib.Variant('(o)', (path,)),
                  lambda *_: self.taking.discard(path))
 
