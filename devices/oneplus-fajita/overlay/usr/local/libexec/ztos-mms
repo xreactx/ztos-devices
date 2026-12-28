@@ -3,9 +3,16 @@
 
     ztos-mms send DIR       DIR holds "to" (numbers, one a line), "text" and
                             "picture" (a JPEG); DIR is removed when it is done.
+    ztos-mms fetch DIR      DIR holds "notice": the MMS notification (a WAP
+                            push, or its m-notification-ind alone). The message
+                            is fetched from where it says and taken apart into
+                            DIR: "from" (the sender), "text", and its pictures as
+                            "picture-1.jpg" and so on; then the carrier is told
+                            it came. DIR is left for the caller.
 
-The exit code says what came of it: 0 the carrier took it, 1 it refused it,
-2 it could not be reached. Nothing about the message goes to the journal.
+The exit code says what came of it: 0 the carrier took it (or the message
+came), 1 it refused it (or it could not be read), 2 it could not be reached,
+3 (fetch) Google keeps it for a signed-in Google account. Nothing about the message goes to the journal.
 
 The carrier's MMS server is only reachable over its own access point, which is
 not the phone's internet when Wi-Fi is on: a data link of its own is opened on
@@ -107,6 +114,283 @@ def response_status(pdu):
                 return None
             i = end + 1
     return None
+
+
+# ---- messages that come in (OMA-WAP-MMS-ENC 1.2, WAP-230-WSP)
+
+MAX_IN = 5 * 1000 * 1000
+# Google Fi brings the notification inside a text, and the message is kept
+# on Google's servers: only these are fetched from (it is a text anyone can
+# send, so the address in it is not trusted otherwise).
+FETCH_HOSTS = ('.googleapis.com', '.fi.goog', '.google.com')
+WELL_KNOWN = {0x03: 'text/plain', 0x1d: 'image/gif', 0x1e: 'image/jpeg', 0x1f: 'image/tiff',
+              0x20: 'image/png', 0x21: 'image/vnd.wap.wbmp', 0x23: 'application/vnd.wap.multipart.mixed',
+              0x33: 'application/vnd.wap.multipart.related', 0x22: 'application/vnd.wap.multipart.*',
+              0x30: 'application/vnd.wap.multipart.alternative'}
+PICTURES = {'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/gif': 'gif',
+            'image/webp': 'webp', 'image/bmp': 'bmp'}
+CHARSETS = {3: 'ascii', 4: 'latin-1', 106: 'utf-8', 1000: 'utf-16', 1015: 'utf-16', 113: 'gbk', 2026: 'big5'}
+
+
+def read_uintvar(b, i):
+    n = 0
+    for _ in range(5):
+        c = b[i]
+        i += 1
+        n = n << 7 | (c & 0x7f)
+        if not c & 0x80:
+            return n, i
+    raise ValueError('bad uintvar')
+
+
+def value_span(b, i):
+    """(start, end) of the header value at i, and the index after it."""
+    c = b[i]
+    if c <= 30:
+        return i + 1, i + 1 + c
+    if c == 31:
+        n, j = read_uintvar(b, i + 1)
+        return j, j + n
+    if c >= 0x80:
+        return i, i + 1
+    end = b.index(b'\0', i)
+    return i, end + 1
+
+
+def text_of(raw):
+    """An Encoded-string-value or Text-string, as a str."""
+    if not raw:
+        return ''
+    charset = 106
+    if raw[0] <= 31:                        # value-length, charset, text
+        start, end = value_span(raw, 0)
+        inner = raw[start:end]
+        if inner and inner[0] >= 0x80:
+            charset, inner = inner[0] & 0x7f, inner[1:]
+        elif len(inner) > 1 and inner[0] <= 30:
+            charset = int.from_bytes(inner[1:1 + inner[0]], 'big')
+            inner = inner[1 + inner[0]:]
+        raw = inner
+    if raw[:1] == b'\x7f':
+        raw = raw[1:]
+    raw = raw.split(b'\0', 1)[0]
+    return raw.decode(CHARSETS.get(charset, 'utf-8'), errors='replace')
+
+
+def headers(pdu):
+    """The MMS headers: [(field, raw value)], and where the body begins (after
+    Content-Type, which is last), with the Content-Type's raw value."""
+    out, i, ctype = [], 0, None
+    while i < len(pdu):
+        field = pdu[i]
+        if field < 0x80:
+            if out and len(out) > 2:
+                break                       # (what follows a notification)
+            raise ValueError('not a well-known header')
+        if field == 0x8d:
+            start, end = i + 1, i + 2       # the version: one byte (Fi's lacks the top bit)
+        elif field == 0x89 and pdu[i + 1] <= 31 and pdu[i + 2:i + 3] == b'\x80' and b'\0' in pdu[i + 3:i + 260] \
+                and pdu[i + 3] >= 0x20:
+            # From, address-present and a plain text: read to its end, as phones
+            # do (Fi's length says 8 whatever the address's)
+            start, end = i + 1, pdu.index(b'\0', i + 3) + 1
+        else:
+            start, end = value_span(pdu, i + 1)
+        if end > len(pdu):
+            raise ValueError('a header runs past the end')
+        if field == 0x89 and pdu[i + 1] <= 31:
+            raw = bytes([end - i - 2]) + pdu[i + 2:end]     # (the length made right)
+        elif pdu[i + 1] <= 31:
+            raw = pdu[i + 1:end]            # with its length, as text_of wants
+        else:
+            raw = pdu[start:end]
+        out.append((field & 0x7f, raw))
+        i = end
+        if field == 0x84:
+            ctype = raw
+            break
+    return out, i, ctype
+
+
+def content_type(raw):
+    """(mime type, charset number) of a Content-type value."""
+    charset = 106
+    if raw[0] >= 0x80:
+        return WELL_KNOWN.get(raw[0] & 0x7f, 'application/octet-stream'), charset
+    if raw[0] > 31:
+        return raw.split(b'\0', 1)[0].decode(errors='replace').lower(), charset
+    start, end = value_span(raw, 0)
+    inner = raw[start:end]
+    if inner[0] >= 0x80:
+        mime, j = WELL_KNOWN.get(inner[0] & 0x7f, 'application/octet-stream'), 1
+    else:
+        z = inner.index(b'\0')
+        mime, j = inner[:z].decode(errors='replace').lower(), z + 1
+    while j + 1 < len(inner):               # parameters: only the charset matters
+        p = inner[j]
+        if p == 0x81:
+            v = inner[j + 1]
+            if v >= 0x80:
+                charset = v & 0x7f
+                j += 2
+            elif v <= 30:
+                charset = int.from_bytes(inner[j + 2:j + 2 + v], 'big')
+                j += 2 + v
+            else:
+                break
+        elif p >= 0x80:
+            try:
+                j = value_span(inner, j + 1)[1]
+            except (ValueError, IndexError):
+                break
+        else:
+            break
+    return mime, charset
+
+
+def multipart(body):
+    """[(mime type, charset, data)] of a multipart body."""
+    parts = []
+    count, i = read_uintvar(body, 0)
+    for _ in range(min(count, 64)):
+        hlen, i = read_uintvar(body, i)
+        dlen, i = read_uintvar(body, i)
+        head = body[i:i + hlen]
+        data = body[i + hlen:i + hlen + dlen]
+        i += hlen + dlen
+        if head:
+            mime, charset = content_type(head)
+            parts.append((mime, charset, data))
+    return parts
+
+
+def notification(raw):
+    """The m-notification-ind in a notice: (transaction id, where to fetch it)."""
+    start = raw.find(b'\x8c\x82')
+    if start < 0:
+        raise ValueError('no MMS notification in it')
+    tid, location = '', ''
+    for field, value in headers(raw[start:])[0]:
+        if field == 0x18:
+            tid = text_of(value)
+        elif field == 0x03:
+            location = text_of(value)
+    return tid, location
+
+
+def sender(fields):
+    for field, value in fields:
+        if field == 0x09:
+            start, end = value_span(value, 0)
+            inner = value[start:end]
+            if inner[:1] == b'\x80':
+                who = text_of(inner[1:])
+                return who.split('/TYPE=', 1)[0].strip()
+    return ''
+
+
+def get(link, url, hops=4):
+    """The message at url, following the server's redirects (each one checked
+    as the first was, and reached over the same link)."""
+    for _ in range(hops):
+        target = urlsplit(url)
+        if target.scheme not in ('http', 'https') or not target.hostname:
+            raise OSError('the message\'s address is not a web address')
+        host = target.hostname.lower()
+        if not any(host.endswith(h) for h in FETCH_HOSTS):
+            raise OSError('the message is not on the carrier\'s server (%s)' % host)
+        port = target.port or (443 if target.scheme == 'https' else 80)
+        address = link.resolve(host)[0]
+        link.route(address)
+        pin = '%s:%d:%s' % (host, port, '[%s]' % address if ':' in address else address)
+        args = ['curl', '-sS', '--max-time', '120', '--max-filesize', str(MAX_IN), '--interface', link.dev,
+                '--resolve', pin, '-H', 'Accept: */*, application/vnd.wap.mms-message, application/vnd.wap.sic',
+                '-A', 'Android-Mms/2.0', '-o', '-', '-w', '\n%{http_code} %{redirect_url}', url]
+        r = subprocess.run(args, capture_output=True, timeout=130)
+        out, _, tail = r.stdout.rpartition(b'\n')
+        code, _, onward = tail.decode(errors='replace').partition(' ')
+        if not r.returncode and code.startswith('3') and onward.strip():
+            if (urlsplit(onward.strip()).hostname or '').lower() == 'accounts.google.com':
+                raise SignIn()
+            url = onward.strip()
+            continue
+        if r.returncode or not code.startswith('2'):
+            raise OSError('the server answered %s (curl %d)' % (code[:3] or '-', r.returncode))
+        return out
+    raise OSError('redirected too many times')
+
+
+class SignIn(Exception):
+    """Google keeps the message for a signed-in Google account (Google's own
+    Messages app), not for the line: it cannot come here."""
+
+
+def notify_resp(tid):
+    """m-notifyresp-ind: retrieved."""
+    return b'\x8c\x83' + b'\x98' + text_value(tid) + b'\x8d\x92' + b'\x95\x81'
+
+
+def save(folder, conf):
+    """The m-retrieve-conf taken apart into folder."""
+    fields, body_at, ctype = headers(conf)
+    if not fields or fields[0] != (0x0c, b'\x84'):
+        raise ValueError('not a retrieved message')
+    who = sender(fields)
+    mime, charset = content_type(ctype) if ctype else ('text/plain', 106)
+    body = conf[body_at:]
+    parts = multipart(body) if 'multipart' in mime else [(mime, charset, body)]
+    texts, n = [], 0
+    for mime, charset, data in parts:
+        if mime == 'text/plain':
+            texts.append(data.decode(CHARSETS.get(charset, 'utf-8'), errors='replace').strip())
+        elif mime in PICTURES and data:
+            n += 1
+            with open(os.path.join(folder, 'picture-%d.%s' % (n, PICTURES[mime])), 'wb') as f:
+                f.write(data)
+    with open(os.path.join(folder, 'from'), 'w') as f:
+        f.write(who)
+    with open(os.path.join(folder, 'text'), 'w') as f:
+        f.write('\n'.join(t for t in texts if t))
+    return n
+
+
+def fetch(folder):
+    with open(os.path.join(folder, 'notice'), 'rb') as f:
+        notice = f.read(64 * 1024)
+    try:
+        tid, location = notification(notice)
+    except (ValueError, IndexError) as e:
+        say('not a notification:', e)
+        return 1
+    if not location:
+        say('the notification says nowhere to fetch it')
+        return 1
+    conf = settings()
+    link = None
+    try:
+        link = Link(conf['apn'])
+        message = get(link, location)
+        try:
+            pictures = save(folder, message)
+        except (ValueError, IndexError, OSError) as e:
+            say('the message could not be read:', e)
+            return 1
+        if tid:
+            try:
+                post(link, conf['mmsc'], conf['proxy'], notify_resp(tid))
+            except (OSError, subprocess.TimeoutExpired) as e:
+                say('the carrier was not told it came:', e)
+    except SignIn:
+        say('not fetched: Google keeps it for a signed-in Google account')
+        return 3
+    except (OSError, subprocess.TimeoutExpired, StopIteration, KeyError, ValueError) as e:
+        say('not fetched:', e)
+        return 2
+    finally:
+        if link:
+            link.close()
+    say('fetched, %d bytes, %d picture(s)' % (len(message), pictures))
+    return 0
 
 
 # ---- the link
@@ -289,9 +573,11 @@ def send(folder):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] != 'send':
+    if len(sys.argv) != 3 or sys.argv[1] not in ('send', 'fetch'):
         print(__doc__)
         sys.exit(1)
+    if sys.argv[1] == 'fetch':
+        sys.exit(fetch(sys.argv[2]))
     try:
         sys.exit(send(sys.argv[2]))
     finally:
