@@ -5,7 +5,10 @@ Stands in for ztoscsf-sensord, which speaks to the Galaxy S9's sensor hub, and
 keeps to its interface (upstream ztmetro/sensord/ztoscsf-sensord.c): commands
 on /run/ztoscsf-sensord.ctl, the state in /run/ztoscsf-sensors/status, and
 "orientation", "brightness-auto" and "proximity" lines to the shell. A sensor
-is only claimed while it is of use: the screen on, or a call up. No "opentone":
+is only claimed while it is of use: the screen on, or a call up. While the
+shell's glance screen shows ("glance on"), proximity too: covered for
+POCKET_NEAR_S (a pocket, face down) the shell hears "pocket near" and darkens
+it, uncovered for POCKET_FAR_S "pocket far". No "opentone":
 it needs the light's colour, which iio-sensor-proxy does not give."""
 import glob
 import math
@@ -29,6 +32,7 @@ PEAK_NITS, FLOOR_L = 400.0, 18.03
 SMOOTH = 0.35               # share of each second's reading taken
 STEP = 40                   # permille: less than this is not worth a change
 BRIGHTER_S, DARKER_S = 2, 5
+POCKET_NEAR_S, POCKET_FAR_S = 1.5, 0.3
 
 
 def say(*words):
@@ -65,7 +69,9 @@ class Sensors:
     def __init__(self):
         self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
         self.want = {'auto': False, 'rotation': True}
-        self.screen, self.call = True, False
+        self.screen, self.call, self.glance = True, False, False
+        self.near = self.pocket = None    # proximity now; what the shell was told
+        self.pocket_timer = 0
         self.claimed = set()
         self.lux = self.smooth = None
         self.goal = self.away_since = None
@@ -96,7 +102,7 @@ class Sensors:
     def status(self):
         os.makedirs(RUN, exist_ok=True)
         state = dict(auto=self.want['auto'], screen=self.screen, opentone=False,
-                     rotation=self.want['rotation'], call=self.call)
+                     rotation=self.want['rotation'], call=self.call, glance=self.glance)
         with open(RUN + '/status.new', 'w') as f:
             f.writelines('%s=%s\n' % (k, 'on' if v else 'off') for k, v in state.items())
         os.rename(RUN + '/status.new', RUN + '/status')
@@ -104,7 +110,7 @@ class Sensors:
     def apply(self):
         """Claim what is of use now, and let go of the rest."""
         useful = {'Accelerometer': self.screen and self.want['rotation'],
-                  'Light': self.screen and self.want['auto'], 'Proximity': self.call}
+                  'Light': self.screen and self.want['auto'], 'Proximity': self.call or self.glance}
         for sensor, use in useful.items():
             if use == (sensor in self.claimed):
                 continue
@@ -135,7 +141,29 @@ class Sensors:
         if 'Light' in self.claimed and 'LightLevel' in values:
             self.lux = values['LightLevel']
         if 'Proximity' in self.claimed and 'ProximityNear' in values:
-            tell_shell('proximity ' + ('near' if values['ProximityNear'] else 'far'))
+            self.near = bool(values['ProximityNear'])
+            if self.call:
+                tell_shell('proximity ' + ('near' if self.near else 'far'))
+            if self.glance:
+                self.pocket_decide()
+
+    def pocket_decide(self):
+        """A change has to hold before the shell hears of it."""
+        if self.pocket_timer:
+            GLib.source_remove(self.pocket_timer)
+            self.pocket_timer = 0
+        if not self.glance or self.near is None or self.near == self.pocket:
+            return
+        wait = POCKET_NEAR_S if self.near else POCKET_FAR_S
+        self.pocket_timer = GLib.timeout_add(int(wait * 1000), self.pocket_say)
+
+    def pocket_say(self):
+        self.pocket_timer = 0
+        if self.glance and self.near is not None and self.near != self.pocket:
+            self.pocket = self.near
+            tell_shell('pocket ' + ('near' if self.near else 'far'))
+            say('pocket', 'near' if self.near else 'far')
+        return False
 
     def brightness(self):
         """Once a second: a hand or a shadow passing over changes nothing."""
@@ -169,6 +197,12 @@ class Sensors:
             if not on and self.call:
                 tell_shell('proximity far')
             self.call = on
+        elif what == 'glance':
+            self.glance = on
+            self.pocket = False if on else None     # (the shell starts it uncovered)
+            if not self.call and 'Proximity' not in self.claimed:
+                self.near = None
+            self.pocket_decide()
         elif what in self.want:
             self.want[what] = on
             self.save()
