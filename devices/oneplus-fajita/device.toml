@@ -14,8 +14,8 @@ category = "community"
 
 [kernel]
 mainline = true
-version = "7.1.0-rc1-sdm845"
-artifacts_sha256 = "a97f990191f868042c6ae70fc11557c2b68ae93eae0d13017fc1be1d891fda95"
+version = "7.1.0-rc1-sdm845-bt13"
+artifacts_sha256 = "a73fe81d5ff7922591483a4c2f98154958da8d0b002ca15751534d614e4199ba"
 soc = "sdm845"
 gpu_driver = "freedreno"
 
