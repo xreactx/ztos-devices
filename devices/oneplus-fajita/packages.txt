@@ -2,3 +2,5 @@
 bluez bluez-utils
 modemmanager libqmi
 iio-sensor-proxy libssc
+# libcamera's (build-camera.sh puts libcamera itself in overlay/usr/local)
+libyaml
