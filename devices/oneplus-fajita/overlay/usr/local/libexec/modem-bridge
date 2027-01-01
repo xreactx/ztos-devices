@@ -35,6 +35,7 @@ PROPS = 'org.freedesktop.DBus.Properties'
 STATUS, CTL = '/run/zrn-modem/status', '/run/zrn-modem.ctl'
 LINKS = {'/run/ztoscorenetworking/status': STATUS, '/run/ztoscorenetworking.ctl': CTL}
 DATA = '/var/lib/ztoscorenetworking'
+DATA_STUCK_S = 8
 CALL_LOG, SMS_LOG, MMS_DIR = DATA + '/calls', DATA + '/sms/log', DATA + '/mms'
 APN_FILE = '/etc/ztoscorenetworking/apn'
 MMS_HELPER = '/usr/local/libexec/ztos-mms'
@@ -172,6 +173,11 @@ class Bridge:
         self.ended = set()          # calls hung up here, whose end the modem has yet to report
         self.taking = set()         # messages being read
         self.data_retry = 0         # (monotonic) not before then: mobile data connected again
+        self.data_stuck = 0         # (monotonic) since when NetworkManager has waited to connect it
+        if not os.path.isdir(DATA):
+            # a new install: mobile data is on until it is turned off
+            os.makedirs(DATA)
+            open(DATA + '/data_on', 'w').close()
         self.mms_queue = []         # picture messages: (send or fetch, folder, what to do with its exit status), first is out
 
     # ---- D-Bus
@@ -222,24 +228,43 @@ class Bridge:
         """Mobile data the network has dropped is connected again. ModemManager
         says the link is down, but NetworkManager goes on showing it as up
         while another link (the calls' own, apn ims) still is, so it never
-        connects again by itself: the phone would have no internet off Wi-Fi."""
-        if not self.modem or self.mms_queue or time.monotonic() < self.data_retry:
+        connects again by itself: the phone would have no internet off Wi-Fi.
+
+        And one NetworkManager never starts on: turned on while the calls' link
+        is up, it finds the modem "connected" and waits for good. Started over,
+        it takes every link down first, and connects (81voltd brings the calls'
+        back). Not in a call, which is on that link."""
+        if not self.modem or self.mms_queue or self.call or time.monotonic() < self.data_retry:
+            self.data_stuck = 0
             return
-        wanted = None
+        wanted = starting = None
         for path in self.get('/org/freedesktop/NetworkManager', NM, NM).get('ActiveConnections', []):
             active = self.get(path, NM + '.Connection.Active', NM)
             if active.get('Type') == 'gsm' and active.get('State') == 2:     # activated
                 wanted = active.get('Uuid')
-        if not wanted:
+            elif active.get('Type') == 'gsm' and active.get('State') == 1:   # activating
+                starting = active.get('Uuid')
+        modem = self.get(self.modem, MODEM) if wanted or starting else {}
+        if not starting or modem.get('State') != 11:        # (11: connected, not connecting)
+            self.data_stuck = 0
+        if not wanted and not (starting and modem.get('State') == 11):
             return
-        for path in self.get(self.modem, MODEM).get('Bearers', []):
+        for path in modem.get('Bearers', []):
             bearer = self.get(path, MM + '.Bearer')
             apn = str(bearer.get('Properties', {}).get('apn', '')).lower()
             if bearer.get('Connected') and bearer.get('Interface') and apn != 'ims':
+                self.data_stuck = 0
                 return
-        say('mobile data was dropped by the network: connecting again')
+        if not wanted:
+            self.data_stuck = self.data_stuck or time.monotonic()
+            if time.monotonic() - self.data_stuck < DATA_STUCK_S:
+                return
+            self.data_stuck = 0
+            say('mobile data is waiting behind the calls\' link: starting it over')
+        else:
+            say('mobile data was dropped by the network: connecting again')
         self.data_retry = time.monotonic() + 120
-        run(('nmcli', '--wait', '60', 'connection', 'up', wanted))
+        run(('nmcli', '--wait', '60', 'connection', 'up', wanted or starting))
 
     def find_modem(self):
         try:
@@ -253,6 +278,9 @@ class Bridge:
             say('modem:', modem or 'none')
             if self.call and self.call != 'fake':
                 self.call_over('drop')
+            if modem and os.path.exists(DATA + '/data_on') and not self.connection():
+                # (a new install: at once, before the calls' link is up)
+                self.data(True)
         if modem and MESSAGING in objects[modem]:
             # whatever came in while nothing here was running
             for sms in self.get(modem, MESSAGING).get('Messages', []):
@@ -741,6 +769,10 @@ class Bridge:
             # (no access point set: NetworkManager finds the carrier's own)
             run(('nmcli', 'connection', 'add', 'type', 'gsm', 'con-name', 'Mobile', 'ifname', '*',
                  'gsm.auto-config', 'yes'))
+        self.data_retry = self.data_stuck = 0
+        if on:
+            for seconds in (4, 13):     # (sooner than the next ticks: someone is waiting for it)
+                GLib.timeout_add_seconds(seconds, lambda: self.data_check() or False)
         self.refresh()
 
     def apn(self):
