@@ -725,6 +725,9 @@ class Bridge:
         if on:
             os.makedirs(DATA, exist_ok=True)
             open(mark, 'w').close()
+            # the time zone, from the cell network's own time: not waiting for
+            # the data link, which may be slow or need an access point set
+            run(('systemctl', 'start', '--no-block', 'ztos-auto-timezone.service'))
         elif os.path.exists(mark):
             os.unlink(mark)
         uuid = self.connection()
